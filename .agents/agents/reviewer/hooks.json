@@ -1,0 +1,16 @@
+{
+  "gauntlet-reviewer": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 40,
+            "command": "sh -c 'top=$(git rev-parse --show-toplevel 2>/dev/null); exec python3 -I -B -c '\\''import json,os,subprocess,sys,urllib.parse\nrel=\"gauntlet/adapters/antigravity/agy_hooks.py\"\ntop=sys.argv[1]\nargs=sys.argv[2:]\nraw=sys.stdin.buffer.read()\nbad=False\ntry:\n ev=json.loads(raw) if raw.strip() else {}\n if not isinstance(ev,dict): ev,bad={},True\nexcept Exception:\n ev,bad={},True\nis_pre=args[:1]==[\"pre-tool\"]\nif bad and is_pre:\n print(json.dumps({\"decision\":\"deny\",\"reason\":\"[gauntlet agy] malformed PreToolUse event JSON\"}))\n sys.exit(0)\ndef norm(u):\n if not isinstance(u,str): return \"\"\n return urllib.parse.unquote(urllib.parse.urlparse(u).path) if u.startswith(\"file:\") else u\nws,seen=[],set()\nraw_ws=ev.get(\"workspacePaths\") if isinstance(ev.get(\"workspacePaths\"),list) else []\nfor c in [*[norm(p) for p in raw_ws], (top or \".\")]:\n if c and os.path.isfile(os.path.join(c,rel)):\n  rc=os.path.realpath(c)\n  if rc not in seen:\n   seen.add(rc)\n   ws.append(c)\nif not ws:\n print(json.dumps({\"decision\":\"deny\",\"reason\":\"[gauntlet agy] agy_hooks.py not found in repository root or workspacePaths\"} if is_pre else {}))\n sys.exit(0)\nif is_pre:\n last=\"\"\n for p in ws:\n  payload=json.dumps(dict(ev,workspacePaths=[p])).encode(\"utf-8\")\n  r=subprocess.run([sys.executable,\"-I\",\"-B\",os.path.join(p,rel),*args],input=payload,cwd=p,stdout=subprocess.PIPE)\n  out=r.stdout.decode(\"utf-8\",\"replace\").strip()\n  try:\n   dec=json.loads(out).get(\"decision\") if (r.returncode==0 and out) else None\n  except Exception:\n   dec=None\n  if dec==\"deny\":\n   print(out)\n   sys.exit(0)\n  if dec!=\"allow\":\n   print(json.dumps({\"decision\":\"deny\",\"reason\":f\"[gauntlet agy] pre-tool failed for {p} (rc={r.returncode})\"}))\n   sys.exit(0)\n  last=out\n print(last)\n sys.exit(0)\necwd=os.path.realpath(norm(ev.get(\"cwd\")) or os.getcwd())\nchosen,best=ws[0],-1\nfor p in ws:\n rp=os.path.realpath(p)\n try:\n  if os.path.commonpath([ecwd,rp])==rp and len(rp)>best:\n   chosen,best=p,len(rp)\n except ValueError:\n  pass\npayload=json.dumps(dict(ev,workspacePaths=[chosen])).encode(\"utf-8\") if not bad else b\"{}\"\nsys.exit(subprocess.run([sys.executable,\"-I\",\"-B\",os.path.join(chosen,rel),*args],input=payload,cwd=chosen).returncode)'\\'' \"$top\" pre-tool --role reviewer'"
+          }
+        ]
+      }
+    ]
+  }
+}
