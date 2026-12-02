@@ -1,0 +1,436 @@
+import java.nio.file.Files
+import java.util.regex.Pattern
+
+def g = project.ext.__gauntlet
+def scope = g.scope
+def baseRef = g.baseRef
+def featuresDir = g.featuresDir
+def buildDirFile = g.buildDirFile
+
+// ------------------------------------------------------------------------------ changed files
+
+// Nothing in this section runs while the build is configured. An ordinary `./gradlew test` configures checkstyleGate
+// and pmdGate (test.mustRunAfter names them): it must not need git, ask the compile task for its arguments or
+// resolve anything. The closures below are called from task actions and lazy providers, and answer once per build.
+
+// git's answer as text; null when git cannot be started
+def gitText = { List<String> args ->
+    try {
+        return providers.exec {
+            commandLine(['git', '-c', 'core.quotePath=false'] + args)
+            workingDir = projectDir
+            ignoreExitValue = true
+        }.standardOutput.asText.get()
+    } catch (Exception ignored) {       // ignoreExitValue covers a failing git, not a missing one
+        return null
+    }
+}
+// git's answer as lines; null when git cannot be started
+def git = { List<String> args -> gitText(args)?.readLines()?.collect { it.trim() }?.findAll { it } }
+// The paths a git command lists with -z, each exactly as named. Without -z git quotes a name that holds a double
+// quote, a backslash or a control character (core.quotePath=false or not) and a line break would cut it in two:
+// `Скидка "VIP".feature` came back as "src/.../Скидка \"VIP\".feature" and matched no file.
+def gitPaths = { List<String> args -> gitText(args)?.tokenize('\u0000') }
+// Lists of paths go to the gauntlet tools as a file of NUL-ended paths, the form `git diff -z` writes. Joined into
+// one argument they were split at every comma: the changed "Скидка, рубли.feature" became two paths that name no
+// file, and the scoped check passed on nothing. A file keeps every character of a name and has no length limit.
+def pathList = { String name, Collection<String> paths ->
+    def list = buildDirFile("gauntlet/${name}")
+    list.parentFile.mkdirs()
+    list.bytes = paths.collect { it + '\u0000' }.join('').getBytes('UTF-8')
+    return list.absolutePath
+}
+// A path as a process started in `dir` reads it: relative, so the directories above `dir` ("/home/me/Acme, Inc")
+// are no part of it - PMD and Cucumber split what they are given at every comma.
+def relativeTo = { File dir, File target ->
+    try {
+        return dir.toPath().toAbsolutePath().normalize().relativize(target.toPath().toAbsolutePath().normalize()).toString() ?: '.'
+    } catch (IllegalArgumentException otherRoot) {      // another drive (Windows): only the absolute path names it
+        return target.absolutePath
+    }
+}
+def gitMissing = 'git is not available'
+def mergeBase = { -> scope == 'all' ? null : git(['merge-base', 'HEAD', baseRef])?.find() }.memoize()
+// Why scope=changed cannot work here (null = fine). Reported by the gauntletScope task, never silently ignored.
+def scopeProblem = { ->
+    if (scope == 'all') {
+        return null
+    }
+    def workTree = git(['rev-parse', '--is-inside-work-tree'])
+    if (workTree != ['true']) {
+        return workTree == null ? gitMissing : 'scope=changed needs a git work tree'
+    }
+    return mergeBase() ? null : "cannot find the merge base of HEAD and '${baseRef}'"
+}.memoize()
+// null = whole codebase; otherwise paths relative to the project directory
+def changedFiles = {
+    if (scope == 'all') {
+        return null
+    }
+    if (scopeProblem()) {
+        return []   // gauntletScope fails the build before any scoped check runs
+    }
+    def files = new LinkedHashSet<String>()
+    files.addAll(gitPaths(['diff', '-z', '--relative', '--name-only', '--diff-filter=ACMR', mergeBase()]) ?: [])
+    files.addAll(gitPaths(['ls-files', '-z', '--others', '--exclude-standard']) ?: [])
+    return files as List<String>
+}.memoize()
+// the changed feature files under the features directory, however acceptance.features is written ("features/",
+// "./features"): the raw setting as a string prefix matched no path, and scope=changed mutated nothing
+def changedFeatures = { ->
+    def root = featuresDir.toPath().toAbsolutePath().normalize()
+    changedFiles()?.findAll { it.endsWith('.feature') && file(it).toPath().toAbsolutePath().normalize().startsWith(root) }
+}
+// The roots of the main source set that hold sources to judge: inside this build's directory (git reports the
+// changed files relative to it) and not under its build directory - a generated root there is build output.
+def mainSourceRoots = { ->
+    def under = { File dir, File parent -> dir.toPath().toAbsolutePath().normalize().startsWith(parent.toPath().toAbsolutePath().normalize()) }
+    sourceSets.main.java.srcDirs.findAll { under(it, projectDir) && !under(it, layout.buildDirectory.get().asFile) }
+}.memoize()
+// null = whole codebase; otherwise the changed .java files under a main source root
+def changedMainJava = { ->
+    def roots = mainSourceRoots()*.toPath()*.toAbsolutePath()*.normalize()
+    changedFiles()?.findAll { path ->
+        path.endsWith('.java') && roots.any { file(path).toPath().toAbsolutePath().normalize().startsWith(it) }
+    }
+}.memoize()
+// What Checkstyle, PMD and CPD look at: the changed main sources, or every main source root.
+def scanTargets = { ->
+    def changed = changedMainJava()
+    (changed == null ? mainSourceRoots() : changed.collect { file(it) }).findAll { it.exists() }
+}
+// The charset javac reads the sources of a compile task with (the order is checked on Gradle 8.14.3, JDK 21 and 25).
+// Gradle's compiler - in process, in its compiler daemon, on a toolchain - gives options.encoding to the compiler
+// API, which then ignores every -encoding argument; the arguments decide only when options.encoding is not set.
+// The command-line javac (options.fork with forkOptions.executable or javaHome) reads nothing but its arguments,
+// and there the last -encoding wins. An argument provider wired to a task that has not run yet cannot be asked.
+def compileEncoding = { String taskName ->
+    def compile = tasks.findByName(taskName)
+    if (!(compile instanceof JavaCompile)) {
+        return taskName == 'compileJava' ? 'UTF-8' : null
+    }
+    def options = compile.options
+    def fork = options.forkOptions
+    def commandLineJavac = options.fork && (fork.executable || (fork.hasProperty('javaHome') && fork.javaHome))
+    if (options.encoding && !commandLineJavac) {
+        return options.encoding
+    }
+    def arguments = options.compilerArgs.collect { it.toString() }
+    options.compilerArgumentProviders.each { provider ->
+        try {
+            arguments.addAll(provider.asArguments().collect { it.toString() })
+        } catch (Exception ignored) {
+            // its task has not run: the provider answers when javac is started, not now
+        }
+    }
+    def flag = arguments.lastIndexOf('-encoding')
+    return flag >= 0 && flag + 1 < arguments.size() ? arguments[flag + 1] : (options.encoding ?: 'UTF-8')
+}.memoize()
+def sourceEncoding = { -> compileEncoding('compileJava') }
+// The text of a source file, or null when its bytes are not valid in the source encoding. javac calls such a
+// byte an error as well ("unmappable character"), so null means the encoding above is not the one the source is
+// written in - reading on with replacement characters would silently turn `Tarifé` into another name.
+def decodeSource = { File src ->
+    try {
+        return java.nio.charset.Charset.forName(sourceEncoding()).newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(src.bytes)).toString()
+    } catch (java.nio.charset.CharacterCodingException | IllegalArgumentException ignored) {
+        return null
+    }
+}
+// JLS 3.3: javac translates Unicode escapes before it reads anything else, so an escaped keyword, quote, comment
+// marker or line end is the real thing. A backslash that follows an odd number of backslashes starts no escape.
+def unicodeEscapes = { String source ->
+    if (!source.contains('\\u')) {
+        return source
+    }
+    def text = new StringBuilder(source.length())
+    def backslashes = 0     // contiguous backslashes right before the current character
+    def i = 0
+    while (i < source.length()) {
+        def c = source.charAt(i)
+        if (c == '\\' && backslashes % 2 == 0) {
+            def digits = i + 1
+            while (digits < source.length() && source.charAt(digits) == 'u') digits++
+            if (digits > i + 1 && digits + 4 <= source.length() && source.substring(digits, digits + 4) ==~ /[0-9a-fA-F]{4}/) {
+                text.append((char) Integer.parseInt(source.substring(digits, digits + 4), 16))
+                i = digits + 4
+                backslashes = 0
+                continue
+            }
+        }
+        backslashes = c == '\\' ? backslashes + 1 : 0
+        text.append(c)
+        i++
+    }
+    return text.toString()
+}
+// The compilation unit as javac reads it, with everything but its top-level code blanked: comments, literals and
+// the bodies of types. CrapGate.java has its own copy of this scan (topLevelSource, it runs without Gradle) -
+// keep the two in step.
+def javaTopLevelSource = { String raw ->
+    def source = unicodeEscapes(raw)
+    def code = new StringBuilder(source.length())
+    def state = 'code'
+    def depth = 0
+    def i = 0
+    while (i < source.length()) {
+        def c = source.charAt(i)
+        def next = i + 1 < source.length() ? source.charAt(i + 1) : '\0'
+        if (state == 'lineComment') {
+            def lineEnd = c == '\n' || c == '\r'        // JLS 3.4: CR, LF and CRLF end a line
+            code.append(lineEnd ? c : ' ')
+            if (lineEnd) state = 'code'
+            i++
+            continue
+        }
+        if (state == 'blockComment') {
+            if (c == '*' && next == '/') {
+                code.append('  ')
+                i += 2
+                state = 'code'
+            } else {
+                code.append(c == '\n' ? c : ' ')
+                i++
+            }
+            continue
+        }
+        if (state == 'textBlock') {
+            if (c == '\\' && i + 1 < source.length()) {
+                code.append(' ').append(next == '\n' ? '\n' : ' ')
+                i += 2
+            } else if (c == '"' && next == '"' && i + 2 < source.length() && source.charAt(i + 2) == '"') {
+                code.append('   ')
+                i += 3
+                state = 'code'
+            } else {
+                code.append(c == '\n' ? c : ' ')
+                i++
+            }
+            continue
+        }
+        if (state == 'string' || state == 'character') {
+            def delimiter = state == 'string' ? '"' : "'"
+            if (c == '\\' && i + 1 < source.length()) {
+                code.append(' ').append(next == '\n' ? '\n' : ' ')
+                i += 2
+            } else {
+                code.append(c == '\n' ? c : ' ')
+                if (c == delimiter) state = 'code'
+                i++
+            }
+            continue
+        }
+        if (c == '/' && next == '/') {
+            code.append('  ')
+            i += 2
+            state = 'lineComment'
+        } else if (c == '/' && next == '*') {
+            code.append('  ')
+            i += 2
+            state = 'blockComment'
+        } else if (c == '"' && next == '"' && i + 2 < source.length() && source.charAt(i + 2) == '"') {
+            code.append('   ')
+            i += 3
+            state = 'textBlock'
+        } else if (c == '"') {
+            code.append(' ')
+            i++
+            state = 'string'
+        } else if (c == "'") {
+            code.append(' ')
+            i++
+            state = 'character'
+        } else if (Character.isIdentifierIgnorable(c)) {
+            i++     // javac drops these from keywords and names (a zero-width joiner, a NUL)
+        } else {
+            if (c == '{') depth++
+            if (c == '}') depth = Math.max(0, depth - 1)
+            code.append(depth == 0 || c == '\n' ? c : ' ')
+            i++
+        }
+    }
+    return code.toString()
+}
+def declaredJavaPackage = { String topLevel ->
+    def pattern = Pattern.compile('(?<![\\p{javaJavaIdentifierPart}$])package\\s+([\\p{javaJavaIdentifierStart}][\\p{javaJavaIdentifierPart}]*(?:\\s*\\.\\s*[\\p{javaJavaIdentifierStart}][\\p{javaJavaIdentifierPart}]*)*)\\s*;')
+    def matcher = pattern.matcher(topLevel)
+    return matcher.find() ? matcher.group(1).replaceAll(/\s+/, '') : ''
+}
+def topLevelTypeNames = { String topLevel ->
+    def names = new LinkedHashSet<String>()
+    def type = Pattern.compile('(?<![\\p{javaJavaIdentifierPart}$])(?:class|interface|enum|record)\\s+([\\p{javaJavaIdentifierStart}][\\p{javaJavaIdentifierPart}]*)')
+    def matcher = type.matcher(topLevel)
+    while (matcher.find()) names << matcher.group(1)
+    return names
+}
+// Whether the top-level code holds more than a package declaration and imports - which is all there is in an
+// empty file, a file of comments and a package-info.java without annotations.
+def declaresSomething = { String topLevel ->
+    topLevel.replaceAll('(?<![\\p{javaJavaIdentifierPart}$])(?:package|import)\\s[^;]*;', ' ').replaceAll('[\\s;]', '') != ''
+}
+// What the compile task compiles: a source the build leaves out - on the source set or on the task itself - has
+// no class and no say in the changed types.
+def compiledSources = { ->
+    def compileJava = tasks.findByName('compileJava')
+    compileJava instanceof JavaCompile ? compileJava.source.files : sourceSets.main.java.files
+}
+// null = whole codebase; otherwise what the scan reads in every changed main source the build compiles
+def changedSources = { ->
+    def changed = changedMainJava()
+    if (changed == null) {
+        return null
+    }
+    def compiled = compiledSources()
+    return changed.findAll { compiled.contains(file(it)) }.collect { path ->
+        def text = decodeSource(file(path))          // null fails gauntletScope before any scoped check runs
+        def topLevel = text == null ? '' : javaTopLevelSource(text)
+        [path: path, name: file(path).name, unreadable: text == null, pkg: declaredJavaPackage(topLevel),
+         types: topLevelTypeNames(topLevel) as List, declares: declaresSomething(topLevel)]
+    }
+}.memoize()
+def qualifiedName = { String pkg, String simpleName -> (pkg ? pkg + '.' : '') + simpleName }
+def changedClassGlobs = { ->
+    changedSources()?.collectMany { source -> source.types.collect { qualifiedName(source.pkg, it) } }?.unique()
+            ?.collectMany { [it, it + '$*'] }
+}
+// The SourceFile attribute of a class file (JVMS 4.7.10); null when it has none (-g:none) or cannot be read.
+def classSourceFile = { File classFile ->
+    def input = new DataInputStream(new ByteArrayInputStream(classFile.bytes))
+    def sourceFile = null
+    try {
+        if (input.readInt() != (int) 0xCAFEBABEL) {
+            return null
+        }
+        input.skipBytes(4)                                              // minor and major version
+        def strings = [:]
+        def constants = input.readUnsignedShort()
+        for (int index = 1; index < constants; index++) {
+            def tag = input.readUnsignedByte()
+            if (tag == 1) {
+                strings[index] = input.readUTF()
+            } else if (tag in [5, 6]) {
+                input.skipBytes(8)
+                index++                                                 // a long or a double takes two entries
+            } else if (tag in [3, 4, 9, 10, 11, 12, 17, 18]) {
+                input.skipBytes(4)
+            } else if (tag == 15) {
+                input.skipBytes(3)
+            } else if (tag in [7, 8, 16, 19, 20]) {
+                input.skipBytes(2)
+            } else {
+                return null
+            }
+        }
+        input.skipBytes(6)                                              // access flags, this class, super class
+        input.skipBytes(2 * input.readUnsignedShort())                  // interfaces
+        def attributes = { ->
+            for (int left = input.readUnsignedShort(); left > 0; left--) {
+                def name = strings[input.readUnsignedShort()]
+                def length = input.readInt()
+                if (name == 'SourceFile') {
+                    sourceFile = strings[input.readUnsignedShort()]
+                } else {
+                    input.skipBytes(length)
+                }
+            }
+        }
+        2.times {                                                       // fields, then methods
+            for (int left = input.readUnsignedShort(); left > 0; left--) {
+                input.skipBytes(6)                                      // access flags, name, descriptor
+                attributes()
+            }
+        }
+        attributes()
+        return sourceFile
+    } catch (IOException ignored) {
+        return null
+    }
+}
+// Backstop for the scan above: it reads sources, and the scoped checks then look at classes. When the two tell
+// different stories a scoped check would look at nothing and pass, so each of them asks first, once the classes
+// are compiled:
+//  - a top-level type derived from a changed source exists as <package>/<Name>.class;
+//  - a changed source that declares anything yields a type;
+//  - a class whose SourceFile attribute (javac writes it unless -g:none) names a changed source of its package
+//    belongs to a type derived from that source - or to an unchanged source of the same name (a second root).
+// package-info.java and module-info.java declare no type and are not asked.
+def changedClassProblems = { ->
+    def sources = (changedSources() ?: []).findAll { !(it.name in ['package-info.java', 'module-info.java']) }
+    def classDirs = sourceSets.main.output.classesDirs.files
+    def packageDirs = { String pkg -> classDirs.collect { pkg ? new File(it, pkg.replace('.', '/')) : it } }
+    def declares = { Collection<String> names, String simpleName -> names.any { simpleName == it || simpleName.startsWith(it + '$') } }
+    def unchangedSources = { ->
+        def compileJava = tasks.findByName('compileJava')
+        def generated = compileJava instanceof JavaCompile ? compileJava.options.generatedSourceOutputDirectory.asFile.getOrNull() : null
+        (compiledSources() + (generated?.isDirectory() ? fileTree(generated).files : [])) - sources.collect { file(it.path) }
+    }.memoize()
+    def unchangedSourceDeclares = { String pkg, String fileName, String simpleName ->
+        unchangedSources().findAll { it.name == fileName }.any { namesake ->
+            def text = decodeSource(namesake)
+            def topLevel = text == null ? '' : javaTopLevelSource(text)
+            declaredJavaPackage(topLevel) == pkg && declares(topLevelTypeNames(topLevel), simpleName)
+        }
+    }
+    def missing = sources.collectMany { source ->
+        source.types.findAll { type -> !packageDirs(source.pkg).any { new File(it, type + '.class').isFile() } }
+                .collect { qualifiedName(source.pkg, it) }
+    }.unique()
+    def silent = sources.findAll { !it.types && it.declares }*.path
+    def underived = []
+    sources.groupBy { [it.pkg, it.name] }.each { key, sameFile ->
+        def (String pkg, String fileName) = key
+        def names = sameFile.collectMany { it.types }
+        packageDirs(pkg).collectMany { (it.listFiles() ?: []) as List }.findAll { it.name.endsWith('.class') }.each { classFile ->
+            def simpleName = classFile.name.replaceFirst(/\.class$/, '')
+            if (!declares(names, simpleName) && classSourceFile(classFile) == fileName && !unchangedSourceDeclares(pkg, fileName, simpleName)) {
+                underived << qualifiedName(pkg, simpleName)
+            }
+        }
+    }
+    underived = underived.findAll { name -> !underived.any { name.startsWith(it + '$') } }      // a type, not its nested classes
+    def problems = []
+    if (missing) {
+        problems << "derived ${missing.join(', ')} from the changed sources, but no such compiled class exists"
+    }
+    if (silent) {
+        problems << "found no class, interface, enum or record declaration in ${silent.join(', ')}, which the build compiles"
+    }
+    if (underived) {
+        problems << "did not derive ${underived.join(', ')} from the changed sources, although the class files name one " +
+                "of them as their source"
+    }
+    return problems
+}.memoize()
+def requireChangedClasses = { ->
+    def problems = changedClassProblems()
+    if (problems) {
+        throw new GradleException("gauntlet: scope=changed ${problems.join('; ')}, so the changed types are unknown and the " +
+                "scoped checks would pass on nothing. Check the source encoding (JavaCompile options.encoding) and the type " +
+                "declaration, or run with -Pgauntlet.scope=all.")
+    }
+}
+
+
+g.putAll([
+        git                 : git,
+        gitPaths            : gitPaths,
+        pathList            : pathList,
+        relativeTo          : relativeTo,
+        gitMissing          : gitMissing,
+        mergeBase           : mergeBase,
+        scopeProblem        : scopeProblem,
+        changedFiles        : changedFiles,
+        changedFeatures     : changedFeatures,
+        mainSourceRoots     : mainSourceRoots,
+        changedMainJava     : changedMainJava,
+        scanTargets         : scanTargets,
+        compileEncoding     : compileEncoding,
+        sourceEncoding      : sourceEncoding,
+        changedSources      : changedSources,
+        changedClassGlobs   : changedClassGlobs,
+        changedClassProblems: changedClassProblems,
+        requireChangedClasses: requireChangedClasses,
+])

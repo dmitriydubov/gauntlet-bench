@@ -1,0 +1,111 @@
+def g = project.ext.__gauntlet
+def configFile = g.configFile
+def setting = g.setting
+def listSetting = g.listSetting
+def excludedClassGlobs = g.excludedClassGlobs
+def tools = g.tools
+def sourceUtf8 = g.sourceUtf8
+def skippedByTheKit = g.skippedByTheKit
+def buildDirFile = g.buildDirFile
+def javaBin = g.javaBin
+def pathList = g.pathList
+def mainSourceRoots = g.mainSourceRoots
+def changedMainJava = g.changedMainJava
+def sourceEncoding = g.sourceEncoding
+def changedSources = g.changedSources
+def requireChangedClasses = g.requireChangedClasses
+
+// ------------------------------------------------------------------------------ CRAP and DRY
+
+jacoco {
+    toolVersion = setting('jacoco.version', '0.8.15')
+}
+class ExcludeJacocoGlobs implements Action<ConfigurableFileTree> {
+    private final List<String> patterns
+
+    ExcludeJacocoGlobs(List<String> patterns) {
+        this.patterns = patterns
+    }
+
+    @Override
+    void execute(ConfigurableFileTree tree) {
+        tree.exclude(patterns)
+    }
+}
+
+def jacocoExcludes = excludedClassGlobs.collectMany { ["**/${it}.class", "**/${it}\$*.class"] }
+tasks.named('jacocoTestReport', JacocoReport) {
+    dependsOn 'test'
+    reports {
+        xml.required = true
+        html.required = true
+    }
+    classDirectories.setFrom(files(sourceSets.main.output.classesDirs.files.collect { dir ->
+        fileTree(dir, new ExcludeJacocoGlobs(jacocoExcludes))
+    }))
+}
+
+tasks.register('crapGate', Exec) {
+    group = 'gauntlet'
+    description = 'CRAP = CC^2 * (1 - coverage)^3 + CC per method; fails above crap.threshold.'
+    dependsOn 'jacocoTestReport', 'gauntletScope'
+    mustRunAfter 'acceptanceTest'
+    executable javaBin
+    args sourceUtf8, "${tools}/CrapGate.java", '--report', buildDirFile('reports/jacoco/test/jacocoTestReport.xml').absolutePath,
+            '--threshold', setting('crap.threshold', '8'), '--allowlist', configFile('crap-allowlist.txt').absolutePath,
+            '--exclude', excludedClassGlobs.join(',')
+    doFirst {
+        args '--encoding', sourceEncoding()
+        def only = changedSources()
+        if (only != null) {
+            requireChangedClasses()             // CrapGate derives the changed types the same way
+            args '--only-file', pathList('crap-changed-sources', only*.path)
+            sourceSets.main.java.srcDirs.each { args '--sources', it.absolutePath }                  // one root each
+        }
+    }
+}
+
+tasks.register('cpdReport', JavaExec) {
+    group = 'gauntlet'
+    description = 'Runs PMD CPD (copy/paste detector) over the main sources.'
+    def report = buildDirFile('reports/cpd/cpd.xml')
+    classpath = configurations.gauntletCpd
+    mainClass = 'net.sourceforge.pmd.cli.PmdCli'
+    args 'cpd', '--language', 'java', '--minimum-tokens', setting('dry.minimumTokens', '60'), '--format', 'xml',
+            '--report-file', report.absolutePath, '--no-fail-on-violation', '--ignore-annotations'
+    if (setting('dry.ignoreIdentifiers', 'true').toBoolean()) {
+        args '--ignore-identifiers'
+    }
+    if (setting('dry.ignoreLiterals', 'true').toBoolean()) {
+        args '--ignore-literals'
+    }
+    // paths (files or directories) relative to the module, left out of the duplicate search (CLI --exclude, CPD 7.0+)
+    listSetting('dry.exclude', '').each { args '--exclude', file(it).absolutePath }
+    // every root of the main source set; the roots and the charset are inputs, known when the task is about to run
+    def roots = providers.provider { mainSourceRoots().findAll { it.exists() } }
+    inputs.files(roots).withPropertyName('mainSourceRoots')
+    inputs.property('sourceEncoding', providers.provider { sourceEncoding() })
+    outputs.file(report)
+    onlyIf { task -> !roots.get().isEmpty() || skippedByTheKit(task, 'no main source root') }
+    doFirst {
+        // positional after "--": CPD splits a --dir value at commas, not a positional one (see pmdGate)
+        args(['--encoding', sourceEncoding(), '--'] + roots.get()*.absolutePath)
+        report.parentFile.mkdirs()
+    }
+}
+
+tasks.register('dryGate', Exec) {
+    group = 'gauntlet'
+    description = 'Fails on duplicated code (in scope: duplications touching a changed file).'
+    dependsOn 'cpdReport', 'gauntletScope'
+    mustRunAfter 'crapGate'
+    executable javaBin
+    args sourceUtf8, "${tools}/DryGate.java", '--report', buildDirFile('reports/cpd/cpd.xml').absolutePath,
+            '--project-dir', projectDir.absolutePath, '--max', setting('dry.maxDuplications', '0')
+    doFirst {
+        def only = changedMainJava()
+        if (only != null) {
+            args '--only-file', pathList('dry-changed-sources', only)
+        }
+    }
+}

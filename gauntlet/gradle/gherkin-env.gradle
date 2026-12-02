@@ -1,0 +1,448 @@
+import java.nio.file.Files
+
+def g = project.ext.__gauntlet
+def gauntletFile = g.gauntletFile
+def setting = g.setting
+def hostSetting = g.hostSetting
+def resolveGherkinShards = g.resolveGherkinShards
+def acceptanceInputs = g.acceptanceInputs
+def acceptanceEnvKeys = g.acceptanceEnvKeys
+def freshMutantRunNonce = g.freshMutantRunNonce
+def buildDirFile = g.buildDirFile
+def gateJavaBin = g.gateJavaBin
+def resolveJvmArgFile = g.resolveJvmArgFile
+def git = g.git
+def relativeTo = g.relativeTo
+def mergeBase = g.mergeBase
+def compileEncoding = g.compileEncoding
+def sourceEncoding = g.sourceEncoding
+def platformProperties = g.platformProperties
+
+// ------------------------------------------------------------------------------ Gherkin mutation
+
+def mutantsDir = buildDirFile('gherkin-mutation/mutants')
+def mutantResults = buildDirFile('gherkin-mutation/results')
+def mutantMessages = buildDirFile('gherkin-mutation/messages')
+def featureTimingsFile = buildDirFile('gauntlet/gherkin-feature-timings.tsv')
+def verifiedMutantsStamp = buildDirFile('gherkin-mutation/verified.sha256')
+def verifiedFeaturesDir = buildDirFile('gherkin-mutation/verified-features')
+// Owner decision 2026-11-28: the verified cache is a local, best-effort accelerator. Its key (computeMutantEnvStamp)
+// does not see every input a run depends on, so a CI run - the verdict a merge relies on - never reuses it.
+def verifiedCacheInCi = g.inCiEnv
+
+def updateDigestWithTree = { java.security.MessageDigest md, File root, boolean excludeFeatures = false ->
+    if (!root.exists()) {
+        md.update("MISSING\n".getBytes('UTF-8'))
+        return
+    }
+    if (root.isFile()) {
+        if (!excludeFeatures || !root.name.endsWith('.feature')) {
+            md.update("FILE:${root.name}:".getBytes('UTF-8'))
+            md.update(root.bytes)
+            md.update("\n".getBytes('UTF-8'))
+        }
+        return
+    }
+    def rootPath = root.toPath().toAbsolutePath().normalize()
+    def entries = []
+    Files.walk(rootPath).withCloseable { stream ->
+        stream.filter { Files.isRegularFile(it) && (!excludeFeatures || !it.toString().endsWith('.feature')) }
+                .forEach { entries << it }
+    }
+    entries.sort { a, b -> rootPath.relativize(a).toString() <=> rootPath.relativize(b).toString() }
+    entries.each { p ->
+        md.update("ENTRY:${rootPath.relativize(p).toString().replace('\\', '/')}:".getBytes('UTF-8'))
+        md.update(Files.readAllBytes(p))
+        md.update("\n".getBytes('UTF-8'))
+    }
+}
+
+def quietTestLogging = { org.gradle.api.tasks.testing.logging.TestLogging tl ->
+    tl.events = EnumSet.noneOf(org.gradle.api.tasks.testing.logging.TestLogEvent)
+    tl.showExceptions = false
+    tl.showCauses = false
+    tl.showStackTraces = false
+    tl.showStandardStreams = false
+}
+
+def silenceMutantTestLogging = { Test task ->
+    quietTestLogging(task.testLogging)
+    org.gradle.api.logging.LogLevel.values().each { level ->
+        quietTestLogging(task.testLogging.get(level))
+    }
+}
+
+class GauntletInternalJvmArgs implements CommandLineArgumentProvider {
+    private final Closure<Iterable<String>> supplier
+
+    GauntletInternalJvmArgs(Closure<Iterable<String>> supplier) {
+        this.supplier = supplier
+    }
+
+    @Override
+    Iterable<String> asArguments() {
+        return supplier.call()
+    }
+}
+
+def maxRetriesOf = { Test task ->
+    def ext = task.extensions.findByName('retry')
+    if (ext == null || !ext.hasProperty('maxRetries')) {
+        return 0
+    }
+    def prop = ext.maxRetries
+    def val = prop instanceof Provider ? prop.getOrElse(0) : prop
+    return (val instanceof Number) ? val.intValue() : 0
+}
+
+def userCucumberPluginsOf = { Test task ->
+    def own = task.systemProperties['cucumber.plugin']?.toString()
+    if (own == null) {
+        def extraArgs = []
+        extraArgs.addAll((task.jvmArgs ?: []).collect { it.toString() })
+        task.jvmArgumentProviders.findAll { !(it instanceof GauntletInternalJvmArgs) }.each { provider ->
+            try {
+                extraArgs.addAll(provider.asArguments().collect { it.toString() })
+            } catch (Exception ignored) {
+            }
+        }
+        def fromArgs = extraArgs.findAll { it.startsWith('-Dcucumber.plugin=') }
+        if (fromArgs) {
+            own = fromArgs[-1].substring('-Dcucumber.plugin='.length())
+        }
+    }
+    if (own == null) {
+        own = task.classpath.files.findResult { platformProperties(it) }?.getProperty('cucumber.plugin')
+    }
+    return (own ?: '').split(',').collect { it.trim() }.findAll { it }
+}
+
+def safeShardedCucumberPlugins = ['pretty', 'progress', 'summary', 'default_summary', 'null_summary', 'usage', 'unused'] as Set
+
+def effectiveGherkinShards = { Test task ->
+    int requested = resolveGherkinShards()
+    if (requested <= 1) {
+        return [shards: 1, reason: null]
+    }
+    int retries = maxRetriesOf(task)
+    if (retries > 0) {
+        return [shards: 1, reason: "test-retry maxRetries=${retries} is active"]
+    }
+    def unsafePlugins = userCucumberPluginsOf(task).findAll { !(it in safeShardedCucumberPlugins) }
+    if (unsafePlugins) {
+        return [shards: 1, reason: "non-console cucumber.plugin (${unsafePlugins.join(', ')}) is configured"]
+    }
+    return [shards: requested, reason: null]
+}
+
+def hashJvmArgFileTree
+hashJvmArgFileTree = { java.security.MessageDigest md, File workDir, String rawArg, Set<String> visited ->
+    def af = resolveJvmArgFile(workDir, rawArg)
+    if (af == null) {
+        return true
+    }
+    try {
+        if (!af.isFile() || !af.canRead()) {
+            return false
+        }
+        def canon = af.canonicalPath
+        if (!visited.add(canon)) {
+            return true
+        }
+        def bytes = af.bytes
+        if (md != null) {
+            md.update("ARGFILE:${canon}:".getBytes('UTF-8'))
+            md.update(bytes)
+            md.update("\n".getBytes('UTF-8'))
+        }
+        for (String line : new String(bytes, 'UTF-8').readLines()) {
+            def trimmed = line.trim()
+            if (trimmed.startsWith('@') && !trimmed.startsWith('@@')) {
+                if (!hashJvmArgFileTree(md, workDir, trimmed, visited)) {
+                    return false
+                }
+            }
+        }
+        return true
+    } catch (Exception ignored) {
+        return false
+    }
+}
+
+def hasUnreadableMutantJvmInput = { Test runTask ->
+    def workDir = runTask.workingDir
+    def visited = new HashSet<String>()
+    for (Object raw : (runTask.jvmArgs ?: [])) {
+        if (!hashJvmArgFileTree(null, workDir, raw.toString(), visited)) {
+            return true
+        }
+    }
+    for (CommandLineArgumentProvider provider : runTask.jvmArgumentProviders.findAll { !(it instanceof GauntletInternalJvmArgs) }) {
+        try {
+            for (String s : provider.asArguments()) {
+                if (!hashJvmArgFileTree(null, workDir, s.toString(), visited)) {
+                    return true
+                }
+            }
+        } catch (Exception ignored) {
+            return true
+        }
+    }
+    return false
+}
+
+def computeMutantEnvStamp = { Test runTask ->
+    def md = java.security.MessageDigest.getInstance('SHA-256')
+    md.update("TOOL\n".getBytes('UTF-8'))
+    updateDigestWithTree(md, gauntletFile('tools/GherkinMutator.java'))
+    updateDigestWithTree(md, gauntletFile('tools/gherkin'))
+    updateDigestWithTree(md, gauntletFile('gauntlet.gradle'))
+    updateDigestWithTree(md, gauntletFile('gradle'))
+    md.update("CLASSPATH\n".getBytes('UTF-8'))
+    sourceSets.acceptanceTest.runtimeClasspath.files.each { entry ->
+        if (entry.isDirectory()) {
+            md.update("DIR:${entry.canonicalPath}\n".getBytes('UTF-8'))
+            updateDigestWithTree(md, entry, true)
+        } else if (entry.isFile()) {
+            md.update("JAR:${entry.canonicalPath}:${entry.length()}:${entry.lastModified()}\n".getBytes('UTF-8'))
+        }
+    }
+    md.update("CONFIG\n".getBytes('UTF-8'))
+    updateDigestWithTree(md, gauntletFile('config'))
+    acceptanceInputs.each { String path ->
+        md.update("ACC_INPUT:${path}\n".getBytes('UTF-8'))
+        updateDigestWithTree(md, file(path))
+    }
+    ['build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts', 'gradle.properties'].each { name ->
+        def f = new File(projectDir, name)
+        if (f.isFile()) {
+            updateDigestWithTree(md, f)
+        }
+    }
+    ['gradle', 'buildSrc'].each { String dirName ->
+        def d = new File(projectDir, dirName)
+        if (d.isDirectory()) {
+            def dPath = d.toPath().toAbsolutePath().normalize()
+            def scripts = []
+            Files.walk(dPath).withCloseable { s ->
+                s.filter { Files.isRegularFile(it) && !it.toString().replace('\\', '/').contains('/build/') &&
+                        it.fileName.toString() ==~ /.*\.(gradle|gradle\.kts|kt|groovy|java|properties)$/ }
+                        .forEach { scripts << it }
+            }
+            scripts.sort { a, b -> dPath.relativize(a).toString() <=> dPath.relativize(b).toString() }
+            scripts.each { p ->
+                md.update("BUILD_LOGIC:${dirName}/${dPath.relativize(p).toString().replace('\\', '/')}:".getBytes('UTF-8'))
+                md.update(Files.readAllBytes(p))
+                md.update("\n".getBytes('UTF-8'))
+            }
+        }
+    }
+    def launcher = runTask.javaLauncher.getOrNull()
+    def javaExec = launcher != null ? launcher.executablePath.asFile.absolutePath : (runTask.executable ?: gateJavaBin())
+    def effectiveMaxHeap = hostSetting('gherkin.maxHeapSize', '') ?: (runTask.maxHeapSize ?: '2g')
+    def effectiveMinHeap = runTask.minHeapSize ?: ''
+    def shardEff = effectiveGherkinShards(runTask).shards
+    def workDir = runTask.workingDir
+    md.update(("JVM:${javaExec}|minHeap:${effectiveMinHeap}|heap:${effectiveMaxHeap}|shards:${shardEff}" +
+            "|ea:${runTask.enableAssertions}|debug:${runTask.debug}|enc:${runTask.defaultCharacterEncoding ?: ''}" +
+            "|wd:${workDir.canonicalPath}|retries:${maxRetriesOf(runTask)}\n").getBytes('UTF-8'))
+    runTask.bootstrapClasspath.files.each { File entry ->
+        if (entry.isDirectory()) {
+            md.update("BOOT_DIR:${entry.canonicalPath}\n".getBytes('UTF-8'))
+            updateDigestWithTree(md, entry, false)
+        } else if (entry.isFile()) {
+            md.update("BOOT_JAR:${entry.canonicalPath}:${entry.length()}:${entry.lastModified()}\n".getBytes('UTF-8'))
+        } else {
+            md.update("BOOT_MISSING:${entry.path}\n".getBytes('UTF-8'))
+        }
+    }
+    def nonGherkinProps = ['gauntlet.pitThreads', 'gauntlet.pitHistory', 'gauntlet.pitMethodImpact',
+                           'gauntlet.lockWaitSeconds', 'gauntlet.gherkinSlowTop', 'gauntlet.gherkinAot'] as Set
+    gradle.startParameter.projectProperties.findAll { !(it.key in nonGherkinProps) }.sort { it.key }.each { k, v ->
+        md.update("P:${k}=${v}\n".getBytes('UTF-8'))
+    }
+    gradle.startParameter.systemPropertiesArgs.sort { it.key }.each { k, v ->
+        md.update("CLI_D:${k}=${v}\n".getBytes('UTF-8'))
+    }
+    runTask.systemProperties.sort { it.key.toString() }.each { k, v ->
+        md.update("TASK_D:${k}=${v}\n".getBytes('UTF-8'))
+    }
+    def visitedArgFiles = new HashSet<String>()
+    boolean unreadableInput = false
+    (runTask.jvmArgs ?: []).each { raw ->
+        def s = raw.toString()
+        md.update("JVM_ARG:${s}\n".getBytes('UTF-8'))
+        if (!hashJvmArgFileTree(md, workDir, s, visitedArgFiles)) {
+            unreadableInput = true
+        }
+    }
+    runTask.jvmArgumentProviders.findAll { !(it instanceof GauntletInternalJvmArgs) }.each { provider ->
+        try {
+            provider.asArguments().each { raw ->
+                def s = raw.toString()
+                md.update("JVM_PROV:${s}\n".getBytes('UTF-8'))
+                if (!hashJvmArgFileTree(md, workDir, s, visitedArgFiles)) {
+                    unreadableInput = true
+                }
+            }
+        } catch (Exception ignored) {
+            md.update("JVM_PROV_UNRESOLVED:${provider.class.name}\n".getBytes('UTF-8'))
+            unreadableInput = true
+        }
+    }
+    if (unreadableInput) {
+        md.update("UNREADABLE_JVM_INPUT:${freshMutantRunNonce}\n".getBytes('UTF-8'))
+    }
+    def trackedEnv = new TreeSet<String>(['_JAVA_OPTIONS', 'JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS'] + acceptanceEnvKeys)
+    def hostEnv = System.getenv()
+    runTask.environment.keySet().each { rawKey ->
+        def k = rawKey?.toString()
+        if (k != null && (k ==~ /^(TEST_|SPRING_|TESTCONTAINERS_|GAUNTLET_|CUCUMBER_|JUNIT_).*/ ||
+                Objects.toString(runTask.environment[rawKey], null) != hostEnv.get(k))) {
+            trackedEnv.add(k)
+        }
+    }
+    hostEnv.keySet().each { String k ->
+        if (!runTask.environment.containsKey(k)) {
+            trackedEnv.add(k)
+        }
+    }
+    trackedEnv.each { String envKey ->
+        def present = runTask.environment.containsKey(envKey)
+        md.update("ENV:${envKey}:${present ? 'SET=' + (runTask.environment[envKey] ?: '') : 'UNSET'}\n".getBytes('UTF-8'))
+    }
+    return md.digest().encodeHex().toString()
+}
+
+def computeMutantRunStamp = { Test runTask ->
+    def md = java.security.MessageDigest.getInstance('SHA-256')
+    md.update("MUTANTS\n".getBytes('UTF-8'))
+    updateDigestWithTree(md, mutantsDir)
+    md.update("ENV:${computeMutantEnvStamp(runTask)}\n".getBytes('UTF-8'))
+    return md.digest().encodeHex().toString()
+}
+
+def verifiedCacheOff = { Test runTask ->
+    verifiedCacheInCi || gradle.startParameter.rerunTasks || hasUnreadableMutantJvmInput(runTask)
+}
+
+def verifiedMutantRunMatches = { Test runTask ->
+    if (verifiedCacheOff(runTask) || !verifiedMutantsStamp.isFile()) {
+        return false
+    }
+    def shardsFile = new File(mutantsDir, 'shards.txt')
+    if (shardsFile.isFile()) {
+        def shards = shardsFile.getText('UTF-8').readLines().collect { it.trim() }.findAll { it }
+        if (!shards || !mutantResults.isDirectory() || !mutantMessages.isDirectory()) {
+            return false
+        }
+        if (!shards.every { s ->
+            new File(mutantResults, "TEST-gherkin-shard-${s}.xml").isFile() &&
+                    new File(mutantMessages, "${s}-jvm-1.ndjson").isFile()
+        }) {
+            return false
+        }
+    } else {
+        def hasXml = mutantResults.isDirectory() && (mutantResults.listFiles()?.any {
+            it.isFile() && it.name.startsWith('TEST-') && it.name.endsWith('.xml')
+        } ?: false)
+        def hasNdjson = mutantMessages.isDirectory() && (mutantMessages.listFiles()?.any {
+            it.isFile() && it.name.endsWith('.ndjson')
+        } ?: false)
+        if (!hasXml || !hasNdjson) {
+            return false
+        }
+    }
+    return verifiedMutantsStamp.getText('UTF-8').trim() == computeMutantRunStamp(runTask)
+}
+
+def compileBaseAcceptanceGlue = { File baseSrcDir, File baseClassesDir ->
+    baseSrcDir.deleteDir()
+    baseClassesDir.deleteDir()
+    baseClassesDir.mkdirs()
+    def existingBaseRoots = sourceSets.acceptanceTest.java.srcDirs
+            .collect { relativeTo(projectDir, it).replace(File.separator, '/') }
+            .findAll { !it.startsWith('..') && git(['ls-tree', '-d', mergeBase(), '--', it]) }
+    if (!existingBaseRoots) {
+        return true
+    }
+    def archiveZip = buildDirFile('gherkin-mutation/base-glue.zip')
+    archiveZip.delete()
+    archiveZip.parentFile.mkdirs()
+    def archived = providers.exec {
+        commandLine(['git', 'archive', '--format=zip', '-o', archiveZip.absolutePath, mergeBase(), '--'] + existingBaseRoots)
+        workingDir = projectDir
+        ignoreExitValue = true
+    }
+    archived.standardOutput.asText.get()
+    if (archived.result.get().exitValue != 0 || !archiveZip.isFile()) {
+        return false
+    }
+    def javaFiles = []
+    new java.util.zip.ZipFile(archiveZip).withCloseable { zf ->
+        zf.entries().each { entry ->
+            if (!entry.isDirectory() && entry.name.endsWith('.java')) {
+                def dest = new File(baseSrcDir, entry.name)
+                dest.parentFile.mkdirs()
+                zf.getInputStream(entry).withCloseable { ins -> dest.bytes = ins.bytes }
+                javaFiles << dest
+            }
+        }
+    }
+    archiveZip.delete()
+    if (!javaFiles) {
+        return true
+    }
+    def compileTask = tasks.findByName('compileAcceptanceTestJava')
+    if (!(compileTask instanceof JavaCompile)) {
+        return false
+    }
+    def javacFile = compileTask.javaCompiler.orNull?.executablePath?.asFile
+            ?: new File(System.getProperty('java.home'), 'bin/javac')
+    if (!javacFile.isFile()) {
+        return false
+    }
+    def javacArgs = ['-d', baseClassesDir.absolutePath,
+                     '-encoding', compileEncoding('compileAcceptanceTestJava') ?: sourceEncoding(),
+                     '-classpath', compileTask.classpath.asPath, '-nowarn']
+    def procPath = compileTask.options.annotationProcessorPath
+    if (procPath != null && !procPath.empty) {
+        javacArgs.addAll(['-processorpath', procPath.asPath])
+    } else {
+        javacArgs << '-proc:none'
+    }
+    if (compileTask.options.release.present) {
+        javacArgs.addAll(['--release', compileTask.options.release.get().toString()])
+    } else if (java.sourceCompatibility && java.targetCompatibility) {
+        javacArgs.addAll(['-source', java.sourceCompatibility.toString(), '-target', java.targetCompatibility.toString()])
+    }
+    javaFiles.sort { it.absolutePath }.each { javacArgs << it.absolutePath }
+    def argFile = buildDirFile('gherkin-mutation/base-glue-javac.args')
+    argFile.setText(javacArgs.collect { '"' + it.replace('\\', '\\\\').replace('"', '\\"') + '"' }.join('\n') + '\n', 'UTF-8')
+    def compiled = providers.exec {
+        commandLine([javacFile.absolutePath, '@' + argFile.absolutePath])
+        workingDir = projectDir
+        ignoreExitValue = true
+    }
+    compiled.standardOutput.asText.get()
+    compiled.standardError.asText.get()
+    return compiled.result.get().exitValue == 0
+}
+
+g.putAll([
+        mutantsDir              : mutantsDir,
+        mutantResults           : mutantResults,
+        mutantMessages          : mutantMessages,
+        featureTimingsFile      : featureTimingsFile,
+        verifiedMutantsStamp    : verifiedMutantsStamp,
+        verifiedFeaturesDir     : verifiedFeaturesDir,
+        verifiedCacheInCi       : verifiedCacheInCi,
+        silenceMutantTestLogging: silenceMutantTestLogging,
+        internalJvmArgs         : { Closure<Iterable<String>> s -> new GauntletInternalJvmArgs(s) },
+        effectiveGherkinShards  : effectiveGherkinShards,
+        computeMutantEnvStamp   : computeMutantEnvStamp,
+        computeMutantRunStamp   : computeMutantRunStamp,
+        verifiedCacheOff        : verifiedCacheOff,
+        verifiedMutantRunMatches: verifiedMutantRunMatches,
+        compileBaseAcceptanceGlue: compileBaseAcceptanceGlue,
+])

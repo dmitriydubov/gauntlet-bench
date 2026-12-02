@@ -1,0 +1,420 @@
+import java.nio.file.Files
+
+def g = project.ext.__gauntlet
+def configFile = g.configFile
+def setting = g.setting
+def hostSetting = g.hostSetting
+def warnCeiling = g.warnCeiling
+def featuresPath = g.featuresPath
+def featuresDir = g.featuresDir
+def acceptanceInputs = g.acceptanceInputs
+def tools = g.tools
+def sourceUtf8 = g.sourceUtf8
+def skippedByTheKit = g.skippedByTheKit
+def buildDirFile = g.buildDirFile
+def compiledGauntletTools = g.compiledGauntletTools
+def javaBin = g.javaBin
+def gateJavaBin = g.gateJavaBin
+def gitPaths = g.gitPaths
+def pathList = g.pathList
+def relativeTo = g.relativeTo
+def mergeBase = g.mergeBase
+def changedFiles = g.changedFiles
+def changedFeatures = g.changedFeatures
+def configureCucumber = g.configureCucumber
+def hasFeatures = g.hasFeatures
+def cucumberMessages = g.cucumberMessages
+def cucumberPlugins = g.cucumberPlugins
+def cucumberRun = g.cucumberRun
+def cucumberInJavaOptions = g.cucumberInJavaOptions
+def acceptanceMessages = g.acceptanceMessages
+def pit = g.pit
+def mutantsDir = g.mutantsDir
+def mutantResults = g.mutantResults
+def mutantMessages = g.mutantMessages
+def featureTimingsFile = g.featureTimingsFile
+def verifiedMutantsStamp = g.verifiedMutantsStamp
+def verifiedFeaturesDir = g.verifiedFeaturesDir
+def verifiedCacheInCi = g.verifiedCacheInCi
+def resolveGherkinSlowTop = g.resolveGherkinSlowTop
+def silenceMutantTestLogging = g.silenceMutantTestLogging
+def internalJvmArgs = g.internalJvmArgs
+def effectiveGherkinShards = g.effectiveGherkinShards
+def computeMutantEnvStamp = g.computeMutantEnvStamp
+def computeMutantRunStamp = g.computeMutantRunStamp
+def verifiedCacheOff = g.verifiedCacheOff
+def verifiedMutantRunMatches = g.verifiedMutantRunMatches
+def compileBaseAcceptanceGlue = g.compileBaseAcceptanceGlue
+def prepareShardAot = g.prepareShardAot
+def finalizeShardAot = g.finalizeShardAot
+
+abstract class GherkinMutantsTest extends Test {
+    private Closure preExecuteHook
+    private Closure shardRunner
+
+    void configureMutantHooks(Closure pre, Closure runner) {
+        this.preExecuteHook = pre
+        this.shardRunner = runner
+    }
+
+    @Override
+    void executeTests() {
+        if (preExecuteHook != null) {
+            preExecuteHook.call(this)
+        }
+        if (shardRunner != null && shardRunner.call(this)) {
+            return
+        }
+        super.executeTests()
+    }
+}
+
+tasks.register('gherkinMutants', Exec) {
+    group = 'gauntlet'
+    description = 'Generates one feature file per mutated Examples value.'
+    dependsOn 'acceptanceTest', 'gauntletScope'
+    if (pit.applied) {
+        mustRunAfter 'pitest'
+    }
+    executable javaBin
+    args sourceUtf8, "${tools}/GherkinMutator.java", 'generate', '--features', featuresPath, '--out', mutantsDir.absolutePath
+    doFirst { Task task ->
+        def runTask = tasks.getByName('gherkinMutantsRun') as Test
+        def shardDecision = effectiveGherkinShards(runTask)
+        if (shardDecision.reason) {
+            logger.lifecycle("gauntlet: falling back to 1 Gherkin mutant shard (${shardDecision.reason})")
+        }
+        def checkHeap = hostSetting('gherkin.maxHeapSize', '') ?: (runTask.maxHeapSize ?: '2g')
+        warnCeiling(task, ['--shards', shardDecision.shards.toString(), '--max-heap', checkHeap.toString()])
+        args '--shards', shardDecision.shards.toString(),
+                '--root', projectDir.absolutePath,
+                '--allowlist', configFile('integrity-allowlist.txt').absolutePath,
+                '--feature-timings', featureTimingsFile.absolutePath,
+                '--acceptance-messages', acceptanceMessages.absolutePath
+        if (verifiedCacheInCi) {
+            logger.lifecycle('gauntlet: CI - the verified Gherkin mutant cache is not reused, every mutant runs')
+        } else if (verifiedCacheOff(runTask)) {
+            verifiedFeaturesDir.deleteDir()
+            verifiedMutantsStamp.delete()
+        } else {
+            def envStamp = computeMutantEnvStamp(runTask)
+            verifiedFeaturesDir.listFiles()?.findAll { it.name != "${envStamp}.tsv" }?.each { it.delete() }
+            args '--verified-cache', new File(verifiedFeaturesDir, "${envStamp}.tsv").absolutePath
+        }
+        def changed = changedFiles()
+        if (changed != null) {
+            // The step definitions and declared external inputs are what this gate checks: a changed glue file,
+            // acceptance resource, or acceptance.inputs file can hollow a step of a feature that did not change.
+            // Deleted glue files, non-Java glue, acceptance resources, or changed acceptance.inputs files fall back to
+            // mutating every feature; modified/added Java glue is narrowed to impacted features via compiled
+            // base-vs-head method bytecode and acceptanceTest's Cucumber message stream.
+            def touched = ((gitPaths(['diff', '-z', '--relative', '--name-only', '--no-renames', mergeBase()]) ?: []) + changed).unique()
+            def accInputPaths = acceptanceInputs.collect { file(it).toPath().toAbsolutePath().normalize() }
+            def changedAccInputs = touched.findAll { String path ->
+                def p = file(path).toPath().toAbsolutePath().normalize()
+                accInputPaths.any { p.startsWith(it) }
+            }
+            def roots = sourceSets.acceptanceTest.allSource.srcDirs.collect { it.toPath().toAbsolutePath().normalize() }
+            def javaRoots = sourceSets.acceptanceTest.java.srcDirs.collect { it.toPath().toAbsolutePath().normalize() }
+            def changedGlue = touched.findAll { path ->
+                !path.endsWith('.feature') && roots.any { file(path).toPath().toAbsolutePath().normalize().startsWith(it) }
+            }
+            if (changedAccInputs) {
+                logger.lifecycle("gauntlet: ${changedAccInputs.size()} acceptance.inputs file(s) changed (" +
+                        "${changedAccInputs.take(3).join(', ')}${changedAccInputs.size() > 3 ? ', ...' : ''}) - every feature is mutated")
+            } else if (changedGlue) {
+                def baseSrcDir = buildDirFile('gherkin-mutation/base-glue-src')
+                def baseClassesDir = buildDirFile('gherkin-mutation/base-glue-classes')
+                def javaOnly = hasFeatures(featuresDir) && acceptanceMessages.isDirectory() && changedGlue.every { path ->
+                    path.endsWith('.java') && file(path).isFile() &&
+                            javaRoots.any { file(path).toPath().toAbsolutePath().normalize().startsWith(it) }
+                }
+                if (javaOnly && compileBaseAcceptanceGlue(baseSrcDir, baseClassesDir)) {
+                    def headDirs = sourceSets.acceptanceTest.output.classesDirs.files*.absolutePath
+                    def impactSpec = [acceptanceMessages.absolutePath, '--base', baseClassesDir.absolutePath, '--head'] + headDirs
+                    logger.lifecycle("gauntlet: ${changedGlue.size()} acceptance glue Java file(s) changed (" +
+                            "${changedGlue.take(3).join(', ')}${changedGlue.size() > 3 ? ', ...' : ''}) - narrowing scope via bytecode + message stream")
+                    args '--only-file', pathList('changed-features', changedFeatures()),
+                            '--glue-impact', pathList('glue-impact', impactSpec)
+                } else {
+                    logger.lifecycle("gauntlet: ${changedGlue.size()} acceptance glue file(s) changed (" +
+                            "${changedGlue.take(3).join(', ')}${changedGlue.size() > 3 ? ', ...' : ''}) - every feature is mutated")
+                }
+            } else {
+                args '--only-file', pathList('changed-features', changedFeatures())
+            }
+        }
+    }
+}
+
+def runMutantShards = { GherkinMutantsTest task, File defaultStream ->
+    def shardsFile = new File(mutantsDir, 'shards.txt')
+    if (!shardsFile.isFile()) {
+        return false
+    }
+    def shards = shardsFile.getText('UTF-8').readLines().collect { it.trim() }.findAll { it }
+    if (shards.size() <= 1) {
+        return false
+    }
+    def mergeIntoOneShard = { String reason ->
+        shards.each { String s ->
+            def sDir = new File(mutantsDir, s)
+            (sDir.listFiles() ?: []).findAll { it.isFile() && it.name.endsWith('.feature') }.each { File f ->
+                Files.move(f.toPath(), new File(mutantsDir, f.name).toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+            sDir.deleteDir()
+        }
+        shardsFile.delete()
+        if (reason) {
+            logger.lifecycle("gauntlet: falling back to 1 Gherkin mutant shard (${reason})")
+        }
+        return false
+    }
+    def lateDecision = effectiveGherkinShards(task)
+    if (lateDecision.shards <= 1) {
+        return mergeIntoOneShard(lateDecision.reason)
+    }
+    if (task.maxParallelForks != 1 || task.forkEvery != 0 || !cucumberInJavaOptions(task).isEmpty()) {
+        return true   // doLast reports the exact tampered setting immediately
+    }
+    def launchArgs = task.allJvmArgs.collect { it.toString() }
+    def lastInLaunch = { String key ->
+        def found = launchArgs.findAll { it.startsWith("-D${key}=") }
+        found ? found[-1].substring(key.length() + 3) : 'unset'
+    }
+    def expectedProps = ['cucumber.execution.parallel.enabled': 'false', 'cucumber.execution.order': 'lexical'] + cucumberRun
+    if (expectedProps.any { key, val -> lastInLaunch(key) != val }) {
+        return true   // a visible argument provider changed the required settings: doLast reports it
+    }
+    def launcher = task.javaLauncher.getOrNull()
+    def javaExec = launcher != null ? launcher.executablePath.asFile.absolutePath : (task.executable ?: gateJavaBin())
+    def runnerClasses = compiledGauntletTools(javaExec)
+    if (runnerClasses == null || !new File(runnerClasses, 'GherkinMutator.class').isFile()) {
+        // A shard launched from GherkinMutator.java would read the UTF-8 source in the file.encoding of the task's
+        // JVM arguments (defaultCharacterEncoding): one Gradle Test run reads features the way the project does.
+        return mergeIntoOneShard('the compiled GherkinMutator runner is unavailable')
+    }
+    def hasLauncher = task.classpath.files.any { File entry ->
+        if (entry.isDirectory()) {
+            return new File(entry, 'org/junit/platform/launcher/core/LauncherFactory.class').isFile()
+        }
+        if (entry.isFile() && entry.name.endsWith('.jar')) {
+            try {
+                return new java.util.zip.ZipFile(entry).withCloseable { zf ->
+                    zf.getEntry('org/junit/platform/launcher/core/LauncherFactory.class') != null
+                }
+            } catch (Exception ignored) {
+                return false
+            }
+        }
+        return false
+    }
+    def extraPlatformJars = []
+    if (!hasLauncher && gradle.gradleHomeDir != null) {
+        def pluginsDir = new File(gradle.gradleHomeDir, 'lib/plugins')
+        if (pluginsDir.isDirectory()) {
+            extraPlatformJars = (pluginsDir.listFiles() ?: []).findAll { File f ->
+                f.isFile() && f.name ==~ /junit-platform-(launcher|engine|commons)-.*\.jar/
+            }
+        }
+    }
+    def cpEntries = [runnerClasses] + (task.classpath.files as List) + extraPlatformJars
+    def aotPlan = prepareShardAot(task, javaExec, cpEntries, launchArgs)
+    def cpPaths = aotPlan != null ? (aotPlan.jarPaths as List<String>) : cpEntries.collect { it.absolutePath }
+    def defaultFeaturesVal = mutantsDir.absolutePath.contains(',') ? relativeTo(projectDir, mutantsDir) : mutantsDir.absolutePath
+    def defaultPluginArg = cucumberPlugins(task, defaultStream)
+    if (aotPlan != null && aotPlan.reuse) {
+        logger.lifecycle("gauntlet: running ${shards.size()} Gherkin mutant shards in parallel (${shards.join(', ')}) with JVM AOTCache ${aotPlan.aotFile.name}")
+    } else {
+        logger.lifecycle("gauntlet: running ${shards.size()} Gherkin mutant shards in parallel (${shards.join(', ')})")
+    }
+    def pool = java.util.concurrent.Executors.newFixedThreadPool(shards.size())
+    try {
+        def futures = shards.withIndex().collect { String shard, int shardIdx ->
+            pool.submit({ ->
+                long t0 = System.nanoTime()
+                def shardFeaturesDir = new File(mutantsDir, shard)
+                def shardWorkDir = shardFeaturesDir.absolutePath.contains(',') ? projectDir : task.workingDir
+                def shardFeaturesVal = shardFeaturesDir.absolutePath.contains(',')
+                        ? relativeTo(projectDir, shardFeaturesDir)
+                        : shardFeaturesDir.absolutePath
+                def shardStream = new File(mutantMessages, "${shard}-jvm-1.ndjson")
+                def shardXml = new File(mutantResults, "TEST-gherkin-shard-${shard}.xml")
+                def shardPluginArg = cucumberPlugins(task, shardStream)
+                def shardJvmArgs = launchArgs.collect { String arg ->
+                    if (arg == "-Dcucumber.features=${defaultFeaturesVal}") {
+                        return "-Dcucumber.features=${shardFeaturesVal}".toString()
+                    }
+                    if (arg == defaultPluginArg) {
+                        return shardPluginArg.toString()
+                    }
+                    return arg
+                }
+                def aotShardFlags = []
+                if (aotPlan != null) {
+                    if (aotPlan.reuse) {
+                        aotShardFlags = ['-XX:AOTMode=auto', "-XX:AOTCache=${aotPlan.aotFile.absolutePath}".toString()]
+                    } else if (shardIdx == 0) {
+                        aotShardFlags = ['-XX:AOTMode=record', "-XX:AOTConfiguration=${aotPlan.aotConf.absolutePath}".toString()]
+                    }
+                }
+                def cmd = [javaExec, '-cp', cpPaths.join(File.pathSeparator)] + aotShardFlags + shardJvmArgs + ['GherkinMutator'] +
+                        ['run-shard', '--shard', shard, '--xml', shardXml.absolutePath]
+                def pb = new ProcessBuilder(cmd.collect { it.toString() })
+                        .directory(shardWorkDir)
+                        .redirectErrorStream(true)
+                pb.environment().clear()
+                task.environment.each { k, v ->
+                    if (k != null && v != null) {
+                        pb.environment().put(k.toString(), v.toString())
+                    }
+                }
+                def proc = pb.start()
+                proc.outputStream.close()
+                def output = proc.inputStream.getText('UTF-8')
+                int exit = proc.waitFor()
+                double secs = (System.nanoTime() - t0) / 1e9d
+                return [shard: shard, exit: exit, output: output, xml: shardXml, secs: secs]
+            } as java.util.concurrent.Callable)
+        }
+        def results = futures.collect { it.get() }
+        results.each { res ->
+            logger.lifecycle(String.format(Locale.ROOT,
+                    "gauntlet: gherkinMutantsRun shard %s finished in %.1f s (exit %d)",
+                    res.shard, res.secs, res.exit))
+        }
+        def failedShard = results.find { it.exit != 0 || !it.xml.isFile() }
+        if (failedShard != null) {
+            if (aotPlan != null && aotPlan.aotConf != null) {
+                (aotPlan.aotConf as File).delete()
+            }
+            if (failedShard.output?.trim()) {
+                System.err.println(failedShard.output.trim())
+            }
+            throw new GradleException("gauntlet: gherkinMutantsRun shard ${failedShard.shard} failed with exit code ${failedShard.exit}")
+        }
+        finalizeShardAot(aotPlan, task, javaExec)
+    } finally {
+        pool.shutdownNow()
+    }
+    return true
+}
+
+tasks.register('gherkinMutantsRun', GherkinMutantsTest) {
+    group = 'gauntlet'
+    description = 'Runs the generated mutant scenarios; failures are the expected outcome.'
+    dependsOn 'gherkinMutants'
+    configureCucumber(it, mutantsDir)
+    systemProperty 'cucumber.junit-platform.naming-strategy', 'long'
+    silenceMutantTestLogging(it)
+    ignoreFailures = true
+    reports.junitXml.outputLocation.set(mutantResults)
+    reports.html.required = false
+    outputs.upToDateWhen { false }
+    jacoco { enabled = false }
+    onlyIf { task ->
+        (!new File(mutantsDir, 'all-cached.tsv').isFile() ||
+                skippedByTheKit(task, 'inputs unchanged since green gherkinMutation')) &&
+                (hasFeatures(mutantsDir) || skippedByTheKit(task, 'no Examples value in scope')) &&
+                (!verifiedMutantRunMatches(task as Test) ||
+                        skippedByTheKit(task, 'inputs unchanged since green gherkinMutation'))
+    }
+    def stream = cucumberMessages(it, mutantMessages)
+    configureMutantHooks(
+            { GherkinMutantsTest task -> silenceMutantTestLogging(task) },
+            { GherkinMutantsTest task -> runMutantShards(task, stream) })
+    doFirst { Test task ->
+        verifiedMutantsStamp.delete()
+        silenceMutantTestLogging(task)
+        // failing scenarios are what this run is for: a project-wide failFast would stop it after the first kill
+        failFast = false
+        // The controls of a row run before its mutants and after them (GherkinMutator generate): one JVM, one scenario
+        // at a time, the files in the order of their names - not as the project runs its own acceptance tests (in
+        // junit-platform.properties, where a system property wins, or in tasks.withType(Test)). In parallel both
+        // controls ran first, and a stand that wears out (a quota) failed the mutant instead: a kill.
+        maxParallelForks = 1
+        forkEvery = 0
+        // Every mutant and control of a shard runs in one worker JVM (forkEvery = 0): Gradle's 512m default heap OOMs on
+        // a module with thousands of scenarios. gherkin.maxHeapSize overrides when set; else keep a project heap or 2g.
+        def configuredHeap = hostSetting('gherkin.maxHeapSize', '')
+        if (configuredHeap) {
+            maxHeapSize = configuredHeap
+        } else if (!maxHeapSize) {
+            maxHeapSize = '2g'
+        }
+        // an argument provider added at execution: the test JVM gets one -D per key, and a provider's beats the
+        // project's jvmArgs and systemProperty, even ones its own doFirst sets after this one. The message stream
+        // records what the run did with them (gherkinMutation judges the order by it).
+        jvmArgumentProviders.add(internalJvmArgs({
+            ['-Dcucumber.execution.parallel.enabled=false', '-Dcucumber.execution.order=lexical'] +
+                    cucumberRun.collect { key, value -> "-D${key}=${value}".toString() } +
+                    [cucumberPlugins(task, stream)]
+        }))
+        // Gradle 8.14 lists the report directory without creating it: recreate it after the wipe
+        mutantResults.deleteDir()
+        mutantResults.mkdirs()
+    }
+    // A doFirst registered before this script (tasks.withType(Test) above the apply line, a convention plugin,
+    // allprojects, an init script) runs after the one above: its forks went through, and its own provider won - the
+    // mutants ran in parallel or in a random order, and the gate passed. So the settings are judged here, after the
+    // test action (it returns when mutants fail: ignoreFailures), where no doFirst can change them any more. Unset
+    // counts as wrong: the kit's provider was removed. The arguments are the ones Gradle lists: _JAVA_OPTIONS in the
+    // task's environment, an argument file, a provider that answers differently after the run or a doLast of the
+    // project that restores the settings are not seen here - gherkinMutation judges the order the scenarios really
+    // ran in, from Cucumber's message stream. This check stays the early message that names the setting.
+    doLast {
+        def last = { String key ->
+            def values = allJvmArgs.findAll { it.startsWith("-D${key}=") }
+            values ? values[-1].substring(key.length() + 3) : 'unset'
+        }
+        def used = [maxParallelForks: maxParallelForks, forkEvery: forkEvery,
+                    'cucumber.execution.parallel.enabled': last('cucumber.execution.parallel.enabled'),
+                    'cucumber.execution.order': last('cucumber.execution.order')] +
+                cucumberRun.collectEntries { key, value -> [(key): last(key)] }
+        def wrong = ([maxParallelForks: 1, forkEvery: 0, 'cucumber.execution.parallel.enabled': 'false',
+                      'cucumber.execution.order': 'lexical'] + cucumberRun).findAll { key, value -> used[key] != value }
+                .collect { key, value -> "${key}=${used[key]}" } + cucumberInJavaOptions(it)
+        if (wrong) {
+            throw new GradleException("gauntlet: gherkinMutantsRun ran with ${wrong.join(', ')}: its controls prove " +
+                    "nothing unless one JVM runs one scenario at a time, in the order of the file names. A doFirst " +
+                    "of the project's own changed what the kit set (one registered before apply from: " +
+                    "tasks.withType(Test), a convention plugin, allprojects, an init script), or _JAVA_OPTIONS of " +
+                    "the task's environment overrides it - keep both off gherkinMutantsRun.")
+        }
+    }
+}
+
+tasks.register('gherkinMutation', Exec) {
+    group = 'gauntlet'
+    description = 'Gherkin acceptance mutation: every mutated Examples value must make a scenario fail.'
+    dependsOn 'gherkinMutantsRun'
+    executable javaBin
+    args sourceUtf8, "${tools}/GherkinMutator.java", 'verdict', '--mutants', mutantsDir.absolutePath, '--results', mutantResults.absolutePath,
+            '--messages', mutantMessages.absolutePath
+    // The glue the mutant run loaded, as compiled - its classpath (configureCucumber): a failure thrown by a transformer
+    // (@ParameterType, ...) is a rejected value, not a kill. Cucumber names a glue method by its class and method, and
+    // so does the verdict: the language of the glue and the encoding of its sources do not matter. The entries go as
+    // a list file (see pathList): a classpath can be long, and a path can hold any separator.
+    def glueClasspath = sourceSets.acceptanceTest.runtimeClasspath
+    doFirst {
+        def runTask = tasks.getByName('gherkinMutantsRun') as Test
+        verifiedMutantsStamp.delete()
+        args '--slow-top', resolveGherkinSlowTop().toString(),
+                '--feature-timings', featureTimingsFile.absolutePath
+        args '--glue-file', pathList('glue-classpath', glueClasspath.files*.absolutePath)
+        if (!verifiedCacheOff(runTask)) {
+            def envStamp = computeMutantEnvStamp(runTask)
+            args '--verified-cache', new File(verifiedFeaturesDir, "${envStamp}.tsv").absolutePath
+        }
+    }
+    doLast { task ->
+        def runTask = tasks.getByName('gherkinMutantsRun') as Test
+        if (task.executionResult.getOrNull()?.exitValue == 0 && !verifiedCacheOff(runTask) &&
+                (hasFeatures(mutantsDir) || new File(mutantsDir, 'all-cached.tsv').isFile())) {
+            verifiedMutantsStamp.parentFile.mkdirs()
+            verifiedMutantsStamp.setText(computeMutantRunStamp(runTask) + '\n', 'UTF-8')
+        } else {
+            verifiedMutantsStamp.delete()
+        }
+    }
+}

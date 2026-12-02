@@ -1,0 +1,495 @@
+/*
+ * =============================================================================================
+ *  GAUNTLET - the checks that let you stop reading AI-written code (after Robert C. Martin).
+ *  HUMAN-OWNED: agents are blocked from editing gauntlet/. Thresholds: gauntlet/config/*.
+ * =============================================================================================
+ *
+ *  Install: in build.gradle(.kts) declare the PIT plugin, then apply this script at the END:
+ *      plugins { ...; id("info.solidsoft.pitest") version "1.19.0" }
+ *      apply(from = "gauntlet/gauntlet.gradle")            // Kotlin DSL, build at the repository root
+ *      apply from: '../gauntlet/gauntlet.gradle'           // Groovy DSL, build in a module directory (monorepo)
+ *  The script finds gauntlet/ next to itself, so it works from any module; src/ and build/ are the module's.
+ *  Several modules in one repository share gauntlet/config/*; a module overrides what differs (basePackage,
+ *  acceptance.glue, exclude.classes, the architecture...) in gauntlet/config/<module>/ - a file there
+ *  replaces the common one of the same name, gauntlet.properties there is an overlay of the common one.
+ *
+ *  Every check runs through the gauntlet tasks below; ./gradlew build gets no gate. What the script does change
+ *  for every task of the build: jacoco on the test task, the files and environment of test.inputs as inputs of
+ *  the test task (a change to one re-runs the tests), and the build lock - every task holds
+ *  .gradle/gauntlet-build.lock (lock.gradle, tasks.configureEach) so that two Gradle runs never share build/.
+ *
+ *  Tasks (group "gauntlet"):
+ *      gauntletFast     integrity -> checkstyle -> PMD (anti-patterns) -> unit tests -> architecture ->
+ *                       test census -> acceptance (Cucumber) -> CRAP -> DRY
+ *      mutationGate     PIT on the classes in scope, no surviving mutants (+ agent-friendly summary)
+ *      gherkinMutation  mutate Examples values one at a time; every mutant must fail a scenario
+ *      gauntlet         all of the above
+ *
+ *  The specification (feature files) is approved by the human in the chat and frozen by the
+ *  Claude Code guard hook once committed; there is no lock file to maintain (see gauntlet/README.md).
+ *
+ *  Scope: -Pgauntlet.scope=changed|all  -Pgauntlet.baseRef=origin/main  (defaults in gauntlet.properties)
+ */
+
+import java.nio.file.Files
+import java.util.regex.Pattern
+import org.gradle.api.tasks.PathSensitivity
+
+// gauntlet/ is wherever this script lives (repository root, or one level above a module's build)
+def gauntletDir = buildscript.sourceFile.parentFile
+def gauntletFile = { String path -> new File(gauntletDir, path) }
+// the module = this build's directory relative to the repository root ('' for a build at the root)
+def moduleName = gauntletDir.parentFile.toPath().toAbsolutePath().normalize()
+        .relativize(projectDir.toPath().toAbsolutePath().normalize()).toString().replace(File.separator, '/')
+// config/<module>/<name> replaces config/<name> when it exists
+def configFile = { String name ->
+    def own = moduleName ? gauntletFile("config/${moduleName}/${name}") : null
+    (own != null && own.exists()) ? own : gauntletFile("config/${name}")
+}
+def gauntletConfig = new Properties()
+gauntletFile('config/gauntlet.properties').withReader('UTF-8') { gauntletConfig.load(it) }
+def moduleProperties = moduleName ? gauntletFile("config/${moduleName}/gauntlet.properties") : null
+if (moduleProperties != null && moduleProperties.exists()) {
+    moduleProperties.withReader('UTF-8') { gauntletConfig.load(it) }   // overlay: the module's keys win
+}
+def setting = { String key, String fallback -> (gauntletConfig.getProperty(key) ?: fallback).trim() }
+def listSetting = { String key, String fallback -> setting(key, fallback).split(',')*.trim().findAll { it } }
+
+def resolveGitCommonDir = { File startDir ->
+    def resolveCommondir = { File gitdir ->
+        def cd = new File(gitdir, 'commondir')
+        if (cd.isFile()) {
+            def rel = cd.getText('UTF-8').trim()
+            if (rel) {
+                def target = new File(rel).isAbsolute() ? new File(rel) : new File(gitdir, rel)
+                if (target.isDirectory()) {
+                    return target.canonicalFile
+                }
+            }
+        }
+        return gitdir.canonicalFile
+    }
+    File cur = startDir.canonicalFile
+    while (cur != null) {
+        def dotGit = new File(cur, '.git')
+        if (dotGit.isDirectory()) {
+            return resolveCommondir(dotGit)
+        }
+        if (dotGit.isFile()) {
+            def gdLine = dotGit.getText('UTF-8').readLines().find { it.startsWith('gitdir:') }
+            if (gdLine) {
+                def raw = gdLine.substring('gitdir:'.length()).trim()
+                def gd = new File(raw).isAbsolute() ? new File(raw) : new File(cur, raw)
+                if (gd.isDirectory()) {
+                    return resolveCommondir(gd)
+                }
+            }
+        }
+        cur = cur.parentFile
+    }
+    return null
+}
+def hostConfig = new Properties()
+def hostSources = [:]
+def hostAliases = ['gauntlet.gherkinShards': 'gherkin.shards', 'gauntlet.pitThreads': 'pit.threads',
+                   'gauntlet.gherkinMaxHeapSize': 'gherkin.maxHeapSize',
+                   'gauntlet.pitHistory': 'pit.history', 'gauntlet.pitMethodImpact': 'pit.methodImpact',
+                   'gauntlet.gherkinAot': 'gherkin.aot']
+def loadHostPropsFile = { File f, String label ->
+    if (f != null && f.isFile()) {
+        def raw = new Properties()
+        f.withReader('UTF-8') { raw.load(it) }
+        def sortedKeys = raw.stringPropertyNames().sort { String a, String b ->
+            int ga = hostAliases.containsKey(a) ? 0 : 1
+            int gb = hostAliases.containsKey(b) ? 0 : 1
+            ga != gb ? (ga <=> gb) : (a <=> b)
+        }
+        sortedKeys.each { String k ->
+            def v = (raw.getProperty(k) ?: '').trim()
+            if (v) {
+                def canon = hostAliases.getOrDefault(k, k)
+                hostConfig.setProperty(canon, v)
+                hostSources[canon] = label
+            }
+        }
+    }
+}
+def ciEnvValue = (System.getenv('CI') ?: '').trim()
+def inCiEnv = 'true'.equalsIgnoreCase(ciEnvValue) || ciEnvValue == '1' ||
+        'true'.equalsIgnoreCase((System.getenv('GITHUB_ACTIONS') ?: '').trim())
+if (!inCiEnv) {
+    def xdg = (System.getenv('XDG_CONFIG_HOME') ?: '').trim()
+    def cfgBase = xdg ? new File(xdg) : new File(System.getenv('HOME') ?: System.getProperty('user.home', ''), '.config')
+    loadHostPropsFile(new File(cfgBase, 'gauntlet/host.properties'), 'user host.properties')
+    def commonGitDir = resolveGitCommonDir(projectDir)
+    if (commonGitDir != null) {
+        loadHostPropsFile(new File(commonGitDir, 'gauntlet-hook/host.properties'), 'repo host.properties')
+    }
+}
+def hostSetting = { String key, String fallback ->
+    (hostConfig.getProperty(key)?.trim()) ?: setting(key, fallback)
+}
+def rootGradle = gradle
+while (rootGradle.parent != null) {
+    rootGradle = rootGradle.parent
+}
+def cliProps = rootGradle.startParameter.projectProperties
+def resolvePositiveInt = { String propName, String propFlag, String fallback ->
+    def raw = cliProps.containsKey(propFlag) ? (cliProps.get(propFlag)?.toString()?.trim() ?: '')
+            : hostSetting(propName, fallback)
+    if (!(raw ==~ /[1-9]\d*/)) {
+        throw new GradleException("gauntlet: ${propName} '${raw}' must be a positive integer (>= 1)")
+    }
+    return raw as int
+}
+def resolveGherkinSlowTop = { ->
+    def cliRaw = cliProps.containsKey('gauntlet.gherkinSlowTop')
+            ? (cliProps.get('gauntlet.gherkinSlowTop')?.toString()?.trim() ?: '')
+            : ''
+    def raw = cliRaw ?: setting('gherkin.slowTop', '10')
+    if (!(raw ==~ /\d+/)) {
+        throw new GradleException("gauntlet: gherkin.slowTop '${raw}' must be a non-negative integer (>= 0)")
+    }
+    return raw as int
+}
+def resolveGherkinShards = { -> resolvePositiveInt('gherkin.shards', 'gauntlet.gherkinShards', '1') }
+def resolvePitThreads = { -> resolvePositiveInt('pit.threads', 'gauntlet.pitThreads', '4') }
+def resolvePitHistory = { ->
+    def cliRaw = cliProps.containsKey('gauntlet.pitHistory')
+            ? (cliProps.get('gauntlet.pitHistory')?.toString()?.trim() ?: '')
+            : ''
+    def raw = (cliRaw ?: hostSetting('pit.history', 'true')).toLowerCase(Locale.ROOT)
+    if (!(raw in ['true', 'false'])) {
+        throw new GradleException("gauntlet: pit.history '${raw}' must be 'true' or 'false'")
+    }
+    return raw == 'true'
+}
+def resolvePitMethodImpact = { ->
+    def cliRaw = cliProps.containsKey('gauntlet.pitMethodImpact')
+            ? (cliProps.get('gauntlet.pitMethodImpact')?.toString()?.trim() ?: '')
+            : ''
+    def raw = (cliRaw ?: hostSetting('pit.methodImpact', 'true')).toLowerCase(Locale.ROOT)
+    if (!(raw in ['true', 'false'])) {
+        throw new GradleException("gauntlet: pit.methodImpact '${raw}' must be 'true' or 'false'")
+    }
+    return raw == 'true'
+}
+def resolveGherkinAot = { ->
+    def cliRaw = cliProps.containsKey('gauntlet.gherkinAot')
+            ? (cliProps.get('gauntlet.gherkinAot')?.toString()?.trim() ?: '')
+            : ''
+    def raw = (cliRaw ?: hostSetting('gherkin.aot', 'auto')).toLowerCase(Locale.ROOT)
+    if (!(raw in ['auto', 'true', 'false'])) {
+        throw new GradleException("gauntlet: gherkin.aot '${raw}' must be 'auto', 'true' or 'false'")
+    }
+    return raw
+}
+resolveGherkinShards()
+resolvePitThreads()
+resolveGherkinSlowTop()
+resolvePitHistory()
+resolvePitMethodImpact()
+resolveGherkinAot()
+def warnCeiling = { Task task, List<String> checkArgs ->
+    def script = gauntletFile('hooks/host_sizing.py')
+    if (!script.isFile()) {
+        return
+    }
+    def pyBins = System.getProperty('os.name', '').toLowerCase(Locale.ROOT).contains('win')
+            ? ['python3', 'python'] : ['python3']
+    for (String py : pyBins) {
+        try {
+            def cmd = [py, '-I', '-B', script.absolutePath, '--project-dir', projectDir.absolutePath, '--check-ceiling'] + checkArgs
+            def proc = new ProcessBuilder(cmd).directory(projectDir).redirectErrorStream(true).start()
+            proc.outputStream.close()
+            def out = proc.inputStream.getText('UTF-8')
+            if (proc.waitFor() == 0) {
+                out.readLines().findAll { it.startsWith('gauntlet: WARNING:') }.each { String line -> task.logger.warn(line) }
+                return
+            }
+        } catch (Exception ignored) {
+        }
+    }
+}
+
+def scope = (findProperty('gauntlet.scope') ?: setting('scope', 'changed')).toString()
+def baseRef = (findProperty('gauntlet.baseRef') ?: setting('baseRef', 'origin/main')).toString()
+def featuresPath = setting('acceptance.features', 'src/acceptanceTest/resources/features')
+def featuresDir = file(featuresPath)
+def glue = setting('acceptance.glue', '')
+// files outside the source sets that tests read (acceptance.inputs, test.inputs): the Stop hook and CI look for them
+// under the module, so an entry must stay inside it
+def moduleFiles = { String key ->
+    def entries = listSetting(key, '')
+    entries.each { path ->
+        if (path.startsWith('/') || path.split('/').contains('..')) {
+            throw new GradleException("gauntlet: ${key} entry '${path}' must be a file inside the module " +
+                    '(a relative path without ..)')
+        }
+    }
+    entries
+}
+def acceptanceInputs = moduleFiles('acceptance.inputs')
+def testInputs = moduleFiles('test.inputs')
+def acceptanceEnvKeys = listSetting('acceptance.env', '')
+def testEnvKeys = listSetting('test.env', '')
+// a change to one of these files must rerun the tests, and a missing one fails the build - a renamed or deleted file
+// must not switch this protection off without a word
+def declareInputs = { Task task, List<String> files, String property ->
+    files.eachWithIndex { path, i ->
+        task.inputs.file(path).withPropertyName("${property}.${i}").withPathSensitivity(PathSensitivity.RELATIVE)
+    }
+}
+def declareEnvInputs = { Test task, List<String> envKeys, String property ->
+    task.inputs.property(property, providers.provider {
+        if (!envKeys) {
+            return 'none'
+        }
+        def md = java.security.MessageDigest.getInstance('SHA-256')
+        envKeys.toSorted().unique().each { String k ->
+            def present = task.environment.containsKey(k)
+            md.update("ENV:${k}:${present ? '1' : '0'}:".getBytes('UTF-8'))
+            if (present && task.environment[k] != null) {
+                md.update(task.environment[k].toString().getBytes('UTF-8'))
+            }
+            md.update("\n".getBytes('UTF-8'))
+        }
+        md.digest().encodeHex().toString()
+    })
+}
+def freshMutantRunNonce = UUID.randomUUID().toString()
+def basePackage = setting('basePackage', '')
+def excludedClassGlobs = listSetting('exclude.classes', '*Application,*MapperImpl')  // not 'excludedClasses': a local of that name would shadow pitest.excludedClasses
+def tools = gauntletFile('tools').absolutePath
+// The tools are compiled once per (gate javac + SHA-256 of tools/*.java) into a shared cache directory, falling back
+// to single-file source launch when javac is unavailable. UTF-8 is passed explicitly for Java 17 under POSIX locales.
+def sourceUtf8 = '-Dfile.encoding=UTF-8'
+// A gate the kit skips itself says why, in the build's output: the Stop hook and CI count a SKIPPED gate as run only
+// with this line. A project's enabled = false, or an onlyIf of its own, skips the task without one.
+def skippedByTheKit = { Task task, String reason ->
+    task.logger.lifecycle("gauntlet: ${task.path} skipped by the kit - ${reason}")
+    return false
+}
+def buildDirFile = { String path -> layout.buildDirectory.file(path).get().asFile }
+
+def compiledGauntletTools = { String javaExecPath ->
+    def binDir = new File(javaExecPath).parentFile
+    if (binDir == null) {
+        return null
+    }
+    def isWin = System.getProperty('os.name', '').toLowerCase(Locale.ROOT).contains('win')
+    def javacFile = new File(binDir, isWin ? 'javac.exe' : 'javac')
+    if (!javacFile.isFile()) {
+        return null
+    }
+    def toolsRoot = gauntletFile('tools')
+    if (!toolsRoot.isDirectory()) {
+        return null
+    }
+    def toolsRootPath = toolsRoot.toPath().toAbsolutePath().normalize()
+    def toolSources = []
+    Files.walk(toolsRootPath).withCloseable { stream ->
+        stream.filter {
+            Files.isRegularFile(it) && it.fileName.toString().endsWith('.java') &&
+                    it.fileName.toString() != 'GauntletPitImpactInterceptorFactory.java'
+        }.forEach { toolSources << it.toFile() }
+    }
+    toolSources.sort { File a, File b ->
+        toolsRootPath.relativize(a.toPath().toAbsolutePath().normalize()).toString().replace('\\', '/') <=>
+                toolsRootPath.relativize(b.toPath().toAbsolutePath().normalize()).toString().replace('\\', '/')
+    }
+    if (!toolSources) {
+        return null
+    }
+    def md = java.security.MessageDigest.getInstance('SHA-256')
+    md.update("JAVAC:${javacFile.canonicalPath}:${javacFile.length()}:${javacFile.lastModified()}\n".getBytes('UTF-8'))
+    toolSources.each { File src ->
+        def rel = toolsRootPath.relativize(src.toPath().toAbsolutePath().normalize()).toString().replace('\\', '/')
+        md.update("SRC:${rel}:".getBytes('UTF-8'))
+        md.update(src.bytes)
+        md.update("\n".getBytes('UTF-8'))
+    }
+    def stamp = md.digest().encodeHex().toString().take(32)
+    def cacheRoots = []
+    if (gradle.gradleUserHomeDir != null) {
+        cacheRoots << new File(gradle.gradleUserHomeDir, 'caches/gauntlet-tools')
+    }
+    cacheRoots << buildDirFile('gauntlet/tool-classes')
+    for (File cacheRoot : cacheRoots) {
+        def targetDir = new File(cacheRoot, stamp)
+        def ready = new File(targetDir, '.ready')
+        if (ready.isFile()) {
+            return targetDir
+        }
+        try {
+            cacheRoot.mkdirs()
+            def tmpDir = Files.createTempDirectory(cacheRoot.toPath(), "${stamp}-tmp-").toFile()
+            try {
+                def cmd = [javacFile.absolutePath, '-encoding', 'UTF-8', '-nowarn', '-d', tmpDir.absolutePath] +
+                        toolSources.collect { it.absolutePath }
+                def proc = new ProcessBuilder(cmd).directory(projectDir).redirectErrorStream(true).start()
+                proc.outputStream.close()
+                proc.inputStream.getText('UTF-8')
+                if (proc.waitFor() != 0) {
+                    tmpDir.deleteDir()
+                    continue
+                }
+                new File(tmpDir, '.ready').setText(stamp + '\n', 'UTF-8')
+                try {
+                    Files.move(tmpDir.toPath(), targetDir.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                } catch (java.nio.file.AtomicMoveNotSupportedException | java.nio.file.FileAlreadyExistsException |
+                         java.nio.file.DirectoryNotEmptyException race) {
+                    if (!ready.isFile()) {
+                        targetDir.deleteDir()
+                        Files.move(tmpDir.toPath(), targetDir.toPath())
+                    } else {
+                        tmpDir.deleteDir()
+                    }
+                }
+                if (ready.isFile()) {
+                    return targetDir
+                }
+            } finally {
+                if (tmpDir.exists()) {
+                    tmpDir.deleteDir()
+                }
+            }
+        } catch (Exception ignored) {
+            // try next cache root or fall back to source launch
+        }
+    }
+    return null
+}.memoize()
+
+def g = [
+        gauntletDir          : gauntletDir,
+        gauntletFile         : gauntletFile,
+        moduleName           : moduleName,
+        moduleProperties     : moduleProperties,
+        configFile           : configFile,
+        gauntletConfig       : gauntletConfig,
+        inCiEnv              : inCiEnv,
+        setting              : setting,
+        hostSetting          : hostSetting,
+        hostSources          : hostSources,
+        resolveGherkinShards : resolveGherkinShards,
+        resolveGherkinSlowTop: resolveGherkinSlowTop,
+        resolvePitThreads    : resolvePitThreads,
+        resolvePitHistory    : resolvePitHistory,
+        resolvePitMethodImpact: resolvePitMethodImpact,
+        resolveGherkinAot    : resolveGherkinAot,
+        warnCeiling          : warnCeiling,
+        listSetting          : listSetting,
+        scope                : scope,
+        baseRef              : baseRef,
+        featuresPath         : featuresPath,
+        featuresDir          : featuresDir,
+        glue                 : glue,
+        acceptanceInputs     : acceptanceInputs,
+        testInputs           : testInputs,
+        acceptanceEnvKeys    : acceptanceEnvKeys,
+        testEnvKeys          : testEnvKeys,
+        declareInputs        : declareInputs,
+        declareEnvInputs     : declareEnvInputs,
+        freshMutantRunNonce  : freshMutantRunNonce,
+        basePackage          : basePackage,
+        excludedClassGlobs   : excludedClassGlobs,
+        tools                : tools,
+        sourceUtf8           : sourceUtf8,
+        skippedByTheKit      : skippedByTheKit,
+        buildDirFile         : buildDirFile,
+        compiledGauntletTools: compiledGauntletTools,
+]
+project.ext.__gauntlet = g
+
+['scope', 'jvm', 'checks', 'tests', 'metrics', 'pit-impact', 'pit', 'gherkin-env', 'gherkin-tasks', 'lock'].each { String part ->
+    apply from: gauntletFile("gradle/${part}.gradle")
+}
+
+def gateJvmOf = g.gateJvmOf
+def gateJava = g.gateJava
+def silenceMutantTestLogging = g.silenceMutantTestLogging
+project.ext.__gauntlet = null
+
+// ------------------------------------------------------------------------------ aggregates
+
+// A gate's verdict is its tool's exit code. A build that sets ignoreExitValue on them (tasks.withType(Exec) { ... }
+// before the kit) let every finding pass; judged after the run, where no doFirst can change the setting any more.
+// checkstyleGate and pmdGate ignore the exit value themselves and judge their XML reports.
+['integrityCheck', 'testCensus', 'acceptanceCheck', 'crapGate', 'cpdReport', 'dryGate', 'pitSummary', 'gherkinMutants',
+ 'gherkinMutation'].each { name ->
+    tasks.named(name) { task ->
+        task.doLast {
+            def exit = task.executionResult.getOrNull()?.exitValue
+            if (exit != null && exit != 0) {
+                throw new GradleException("gauntlet: ${task.path} ended with exit value ${exit}, and the build ignores " +
+                        "exit values (ignoreExitValue = true): a gate's verdict is its tool's exit code. Remove that " +
+                        "setting.")
+            }
+        }
+    }
+}
+
+tasks.register('gauntletQuick') {
+    group = 'gauntlet'
+    description = 'Pre-acceptance gate checks: integrity, checkstyle, PMD, unit and architecture tests, test census, CRAP, DRY.'
+    dependsOn 'gauntletScope', 'integrityCheck', 'checkstyleGate', 'pmdGate', 'test', 'archTest', 'testCensus',
+            'crapGate', 'dryGate'
+}
+
+tasks.register('gauntletFast') {
+    group = 'gauntlet'
+    description = 'Integrity, checkstyle, PMD, unit, architecture and acceptance tests, the test census, CRAP, DRY.'
+    dependsOn 'gauntletScope', 'integrityCheck', 'checkstyleGate', 'pmdGate', 'test', 'archTest', 'testCensus',
+            'acceptanceTest', 'acceptanceCheck', 'crapGate', 'dryGate'
+}
+
+tasks.register('gauntlet') {
+    group = 'gauntlet'
+    description = 'The whole gauntlet: gauntletFast + mutationGate + gherkinMutation.'
+    dependsOn 'gauntletFast', 'mutationGate', 'gherkinMutation'
+}
+
+// ------------------------------------------------------------------------------ gate JVM
+
+// The gate JVM is the last word on these tasks, whatever the project says about its Test/JavaExec tasks before
+// this script, after it or in afterEvaluate: the configuration is added once every project is evaluated. (Later
+// is too late - Gradle fixes the launcher of a task when it puts the task into the task graph.) Gradle also keeps
+// a launcher that was read once the project is evaluated, and an init script's projectsEvaluated runs before this
+// one: so the gate JVM is set as well when a task is created (for what reads launchers in afterEvaluate - an IDE's
+// model builder, an init script) and after the project's own afterEvaluate actions (an action added from inside
+// afterEvaluate runs after all of them), over a launcher the project pinned there.
+def gateTasks = ['checkstyleGate', 'pmdGate', 'cpdReport', 'acceptanceTest', 'archTest', 'gherkinMutantsRun',
+                 'integrityCheck', 'testCensus', 'acceptanceCheck', 'crapGate', 'dryGate', 'pitSummary', 'gherkinMutants',
+                 'gherkinMutation']
+def gateJvmOfTasks = { ->
+    gateTasks.each { tasks.named(it) { gateJvmOf(it) } }
+    plugins.withId('info.solidsoft.pitest') {
+        tasks.named('pitest') { gateJvmOf(it) }
+    }
+}
+gateJvmOfTasks()
+afterEvaluate {
+    afterEvaluate {
+        gateJvmOfTasks()
+        tasks.named('gherkinMutantsRun') { silenceMutantTestLogging(it as Test) }
+    }
+}
+gradle.projectsEvaluated {
+    gateTasks.each { tasks.named(it) { gateJava(it) } }
+    plugins.withId('info.solidsoft.pitest') {
+        tasks.named('pitest') { gateJava(it) }
+    }
+}
+
+// ------------------------------------------------------------------------------ configuration cache
+
+// A project may enable the configuration cache (org.gradle.configuration-cache=true in gradle.properties).
+// Several gauntlet tasks read the project while they run (file() in onlyIf, sourceSets and javaLauncher in
+// doFirst), which the cache forbids. They opt out explicitly (Task.notCompatibleWithConfigurationCache): a build
+// that runs any of them discards its cache entry instead of failing; the project's own builds keep the cache.
+def notCacheable = { Task task -> task.notCompatibleWithConfigurationCache('gauntlet tasks read the project at execution time') }
+['gauntletInfo', 'gauntletScope', 'integrityCheck', 'checkstyleGate', 'pmdGate', 'archTest', 'testCensus', 'acceptanceTest',
+ 'acceptanceCheck', 'crapGate', 'cpdReport', 'dryGate', 'pitSummary', 'mutationGate', 'gherkinMutants',
+ 'gherkinMutantsRun', 'gherkinMutation', 'gauntletQuick', 'gauntletFast', 'gauntlet'].each { tasks.named(it, notCacheable) }
+plugins.withId('info.solidsoft.pitest') { tasks.named('pitest', notCacheable) }

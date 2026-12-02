@@ -1,0 +1,504 @@
+import java.nio.file.Files
+
+def g = project.ext.__gauntlet
+def gauntletFile = g.gauntletFile
+def setting = g.setting
+def inCiEnv = g.inCiEnv
+def resolveGherkinAot = g.resolveGherkinAot
+def buildDirFile = g.buildDirFile
+def tools = g.tools
+def sourceUtf8 = g.sourceUtf8
+def compiledGauntletTools = g.compiledGauntletTools
+
+// ------------------------------------------------------------------------------ source sets
+
+apply plugin: 'java'
+apply plugin: 'jacoco'
+
+def gateJavaHome = System.getenv('GAUNTLET_GATE_JAVA_HOME') ?: (findProperty('gauntlet.gateJavaHome') ?: '').toString()
+def gateJavaVersion = setting('gate.java.version', '')
+// a toolchain is asked for by its major version: 21.0.2, 17-ea and 1.8 are 21, 17 and 8
+def gateJavaMajor = gateJavaVersion.replaceFirst(/^1\./, '').find(/^\d+/)
+// the oldest Java every gate task runs on - Checkstyle 12.3.1 is Java 17 bytecode, the kit's tools need 16 (records,
+// Stream.toList): an older gate is named when a gate task starts, and no toolchain is looked up for it
+def gateJavaMin = 17
+// GAUNTLET_GATE_JAVA_HOME names the JVM itself: then no toolchain is looked up at all
+def gateJavaLauncher = !gateJavaHome && gateJavaMajor && (gateJavaMajor as int) >= gateJavaMin ? javaToolchains.launcherFor {
+    languageVersion = JavaLanguageVersion.of(gateJavaMajor as int)
+} : null
+def javaBin = "${System.getProperty('java.home')}/bin/java"
+def jvmVersionInfo = { String execPath ->
+    if (!execPath) {
+        return [major: 0, fingerprint: 'unknown', said: '']
+    }
+    def keyFile = new File(execPath)
+    def canon = keyFile.exists() ? keyFile.canonicalPath : execPath
+    try {
+        def proc = new ProcessBuilder([execPath, '-XshowSettings:properties', '-version'])
+                .redirectErrorStream(true).start()
+        proc.outputStream.close()
+        def said = proc.inputStream.getText('UTF-8')
+        proc.waitFor()
+        def spec = said =~ /(?m)^\s*java\.specification\.version = (\S+)\s*$/
+        def ver = said =~ /(?m)^\s*java\.version = (\S+)\s*$/
+        def vmVer = said =~ /(?m)^\s*java\.vm\.version = (\S+)\s*$/
+        def vendor = said =~ /(?m)^\s*java\.vendor = (.+?)\s*$/
+        def arch = said =~ /(?m)^\s*os\.arch = (\S+)\s*$/
+        def majorStr = spec.find() ? spec.group(1).replaceFirst(/^1\./, '').find(/^\d+/) : null
+        int major = majorStr ? majorStr.toInteger() : 0
+        def fp = [canon,
+                  ver.find() ? ver.group(1) : '',
+                  vmVer.find() ? vmVer.group(1) : '',
+                  vendor.find() ? vendor.group(1) : '',
+                  arch.find() ? arch.group(1) : ''].join('|')
+        def summary = said.readLines().findAll { it.trim() && !it.startsWith('Picked up ') }.take(3).join(' / ')
+        return [major: major, fingerprint: fp, said: summary]
+    } catch (Exception e) {
+        return [major: 0, fingerprint: "${canon}|error:${e.message}".toString(), said: e.message ?: '']
+    }
+}.memoize()
+def gateHomeJava = "${gateJavaHome}/bin/java".toString()
+def gateHomeName = System.getenv('GAUNTLET_GATE_JAVA_HOME') ? 'GAUNTLET_GATE_JAVA_HOME' : 'gauntlet.gateJavaHome'
+// The home names a JVM, not a version: its java says which Java it is (java.specification.version 1.8, 11, 17, read
+// as gate.java.version is). Asked once, when a gate task starts - a build without gate tasks never starts it.
+def gateHomeVersion = { ->
+    try {
+        def probe = providers.exec {
+            commandLine(gateHomeJava, '-XshowSettings:properties', '-version')
+            ignoreExitValue = true
+        }
+        def said = probe.standardError.asText.get() + probe.standardOutput.asText.get()
+        def spec = said =~ /(?m)^\s*java\.specification\.version = (\S+)\s*$/
+        return [major: spec.find() ? spec.group(1).replaceFirst(/^1\./, '').find(/^\d+/) : null,
+                said : said.readLines().findAll { it.trim() && !it.startsWith('Picked up ') }.take(3).join(' / ')]
+    } catch (Exception cannotStart) {           // no such file, not executable
+        return [major: null, said: cannotStart.message]
+    }
+}.memoize()
+def gateJavaBin = { ->
+    if (gateJavaHome) {
+        // gate.java.version's minimum holds for the home as well: an older JVM started the gate tasks and failed in
+        // them with errors of its own (JDK 8: a main class not found, a class version) instead of being named
+        def version = gateHomeVersion()
+        if (!version.major) {
+            throw new GradleException("gauntlet: ${gateHomeName} '${gateJavaHome}' names no Java the gate can run on: " +
+                    "${gateHomeJava} did not tell its version (${version.said}). Point it at the home of a JDK " +
+                    "${gateJavaMin} or newer.")
+        }
+        if ((version.major as int) < gateJavaMin) {
+            throw new GradleException("gauntlet: ${gateHomeName} '${gateJavaHome}' is Java ${version.major}: the gate " +
+                    "JVM runs the gauntlet's own tools, which need Java ${gateJavaMin} or newer. The application keeps " +
+                    "its own Java (JAVA_HOME, project.java.version); point ${gateHomeName} at a JDK ${gateJavaMin} or newer" +
+                    (gateHomeName == 'GAUNTLET_GATE_JAVA_HOME' ? " - the kit's CI sets it to the JDK of gate.java.version, " +
+                            "or of project.java.version when that is empty." : "."))
+        }
+        return gateHomeJava
+    }
+    if (gateJavaVersion && !gateJavaMajor) {
+        throw new GradleException("gauntlet: gate.java.version '${gateJavaVersion}' names no Java version - write its " +
+                "major version (21), in gauntlet/config/gauntlet.properties or the module's overlay.")
+    }
+    if (gateJavaMajor && (gateJavaMajor as int) < gateJavaMin) {
+        // the gate JVM runs the gauntlet's own code - its tools and its ArchUnit test - written for Java 17
+        throw new GradleException("gauntlet: gate.java.version '${gateJavaVersion}' is Java ${gateJavaMajor}: the gate " +
+                "JVM runs the gauntlet's own tools, which need Java ${gateJavaMin} or newer. The application keeps " +
+                "its own Java (project.java.version); write the gate's as ${gateJavaMin} or newer.")
+    }
+    return gateJavaLauncher != null ? gateJavaLauncher.get().executablePath.asFile.absolutePath : javaBin
+}
+// A project may pin `executable` or `javaLauncher` on every Test/JavaExec task, and Gradle refuses a launcher and
+// an executable that disagree. A gate task therefore gets both: its launcher is the gate JVM, and `executable`
+// either names the same JVM or is cleared. Nothing here resolves the toolchain while the build is configured.
+def gateJvmOf = { task ->
+    if (!(task instanceof JavaExec || task instanceof Test) || !(gateJavaHome || gateJavaLauncher != null)) {
+        return
+    }
+    try {
+        if (gateJavaHome) {
+            task.executable = gateHomeJava              // its version is checked when the task starts (gateJava)
+            task.javaLauncher.set(null)                 // without a launcher of its own the task follows `executable`
+        } else {
+            task.setExecutable((String) null)
+            task.javaLauncher = gateJavaLauncher
+        }
+    } catch (IllegalStateException alreadyRead) {
+        // Something read the task's launcher once the project was evaluated (an IDE's model builder, a plugin in
+        // an init script), and Gradle keeps a launcher that was read. The task runs with that one if it is the
+        // gate JVM - checked when the task starts.
+    }
+}
+def gateJava = { task ->
+    if (task instanceof Exec && !(task instanceof JavaExec)) {
+        task.doFirst {
+            def gateBin = gateJavaBin()
+            task.executable = gateBin
+            def currentArgs = new ArrayList<String>(task.args.collect { it.toString() })
+            if (currentArgs.size() >= 2 && currentArgs[0] == sourceUtf8 &&
+                    currentArgs[1].startsWith(tools) && currentArgs[1].endsWith('.java')) {
+                def classesDir = compiledGauntletTools(gateBin)
+                if (classesDir != null) {
+                    def mainCls = new File(currentArgs[1]).name.replaceFirst(/\.java$/, '')
+                    task.setArgs([sourceUtf8, '-cp', classesDir.absolutePath, mainCls] + currentArgs.drop(2))
+                }
+            }
+        }
+        return
+    }
+    if ((task instanceof JavaExec || task instanceof Test) && (gateJavaHome || gateJavaVersion)) {
+        gateJvmOf(task)
+        // The JVM the gate asks for is an input of the task. A launcher fixed before the gauntlet could set it stays
+        // when only gate.java.version or the gate home changes: the task would be UP-TO-DATE or come from the
+        // build cache, and the check below would never run.
+        task.inputs.property('gauntletGateJvm', gateJavaHome ? "home ${gateJavaHome}".toString()
+                : "Java ${gateJavaMajor ?: gateJavaVersion}".toString())
+        task.doFirst {
+            def launcher = task.javaLauncher.getOrNull()
+            def used = launcher != null ? launcher.executablePath.asFile : new File(task.executable ?: javaBin)
+            def gate = new File(gateJavaBin())
+            def same = gateJavaHome ? used.canonicalPath == gate.canonicalPath
+                    : (launcher != null ? launcher.metadata.languageVersion.asInt() == (gateJavaMajor as int)
+                    : used.canonicalPath == gate.canonicalPath)
+            if (!same) {
+                throw new GradleException("gauntlet: ${task.path} would run on ${used}, not on the gate JVM " +
+                        "(${gateJavaHome ?: 'Java ' + gateJavaMajor}). Something in this build fixed the task's launcher " +
+                        "before the gauntlet could set it - an init script or a plugin that reads the launchers of JVM " +
+                        "tasks after the project is evaluated. Run without it, or make gate.java.version the Java of " +
+                        "that launcher.")
+            }
+        }
+    }
+}
+
+sourceSets {
+    acceptanceTest {
+        compileClasspath += sourceSets.main.output
+        runtimeClasspath += sourceSets.main.output
+    }
+    archTest {
+        java.srcDirs = [gauntletFile('archtest')]
+        resources.srcDirs = []
+        compileClasspath += sourceSets.main.output
+        runtimeClasspath += sourceSets.main.output
+    }
+}
+
+configurations {
+    acceptanceTestImplementation.extendsFrom testImplementation
+    acceptanceTestRuntimeOnly.extendsFrom testRuntimeOnly
+    archTestImplementation.extendsFrom testImplementation
+    archTestRuntimeOnly.extendsFrom testRuntimeOnly
+    gauntletCpd
+    gauntletCheckstyle
+}
+
+def addDefault = { String configuration, List<Object> notations ->
+    if (configurations.getByName(configuration).dependencies.isEmpty()) {
+        notations.each { dependencies.add(configuration, it) }
+    }
+}
+def cucumberVersion = setting('cucumber.version', '7.23.0')
+// The gates read Cucumber's message stream (acceptanceCheck, gherkinMutation). Cucumber 7 writes it with a JSON library
+// of its own; Cucumber 8 needs Jackson 2 or 3 on the classpath and fails the run without it. jackson-databind goes in
+// without a version, so a BOM or the Spring dependency-management plugin gives it the version it gives jackson-core and
+// jackson-annotations (a databind of its own version next to Boot's jackson-core broke Cucumber at start); only where
+// nothing names a version does jackson.version decide, as a version the kit prefers.
+def jacksonForCucumber = (cucumberVersion.find(/^\d+/) ?: '0').toInteger() >= 8 &&
+        configurations.getByName('acceptanceTestImplementation').dependencies.isEmpty()
+addDefault('acceptanceTestImplementation', [
+        dependencies.platform("io.cucumber:cucumber-bom:${cucumberVersion}"),
+        'io.cucumber:cucumber-java',
+        'io.cucumber:cucumber-junit-platform-engine'] +
+        (setting('acceptance.spring', 'true').toBoolean() ? ['io.cucumber:cucumber-spring'] : []) +
+        (jacksonForCucumber ? ['tools.jackson.core:jackson-databind'] : []))
+if (jacksonForCucumber) {
+    dependencies.constraints.add('acceptanceTestImplementation', 'tools.jackson.core:jackson-databind') {
+        version { prefer setting('jackson.version', '3.2.1') }
+    }
+}
+addDefault('archTestImplementation', ["com.tngtech.archunit:archunit:${setting('archunit.version', '1.5.1')}"])
+addDefault('gauntletCheckstyle', ["com.puppycrawl.tools:checkstyle:${setting('checkstyle.version', '12.3.1')}"])
+addDefault('gauntletCpd', ["net.sourceforge.pmd:pmd-cli:${setting('pmd.version', '7.27.0')}",     // pmdGate and cpdReport
+                           "net.sourceforge.pmd:pmd-java:${setting('pmd.version', '7.27.0')}"])
+
+def resolveJvmArgFile = { File workDir, String rawArg ->
+    if (rawArg == null || !rawArg.startsWith('@') || rawArg.startsWith('@@') || rawArg.length() <= 1) {
+        return null
+    }
+    def pathPart = rawArg.substring(1).trim()
+    if (pathPart.length() >= 2 && ((pathPart.startsWith('"') && pathPart.endsWith('"')) ||
+            (pathPart.startsWith("'") && pathPart.endsWith("'")))) {
+        pathPart = pathPart.substring(1, pathPart.length() - 1)
+    }
+    if (!pathPart) {
+        return null
+    }
+    def f = new File(pathPart)
+    f.isAbsolute() ? f : new File(workDir, pathPart)
+}
+
+def aotDir = buildDirFile('gauntlet/aot')
+def aotCpDir = buildDirFile('gauntlet/aot/cp')
+def aotForbiddenOpts = ['--add-exports', '--add-opens', '--add-reads', '--illegal-native-access',
+                        '--limit-modules', '--patch-module', '--upgrade-module-path'] as Set
+def aotForbiddenPrefixes = ['-javaagent:', '-agentpath:', '-Xshare:off', '-Xshare:dump',
+                            '-XX:AOTMode', '-XX:AOTCache', '-XX:AOTConfiguration',
+                            '-XX:SharedArchiveFile', '-XX:ArchiveClassesAtExit', '-Djava.system.class.loader=']
+
+def aotIncompatibleFlag = { List<String> launchArgs, Test task ->
+    if (task.debug) return 'debug mode enabled'
+    def allTokens = []
+    def visited = new HashSet<String>()
+    def collectTokens
+    collectTokens = { List<String> src ->
+        for (String raw : src) {
+            if (raw == null) continue
+            def af = resolveJvmArgFile(task.workingDir, raw)
+            if (af != null) {
+                if (!af.isFile() || !af.canRead()) return 'unreadable @argfile'
+                def canon = af.canonicalPath
+                if (visited.add(canon)) {
+                    def subErr = collectTokens(af.getText('UTF-8').readLines().collectMany { it.trim().tokenize() })
+                    if (subErr != null) return subErr
+                }
+            } else {
+                allTokens << raw
+            }
+        }
+        return null
+    }
+    def argErr = collectTokens(launchArgs)
+    if (argErr != null) return argErr
+    ['_JAVA_OPTIONS', 'JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS'].each { String key ->
+        def v = task.environment[key]?.toString() ?: ''
+        if (v.trim()) allTokens.addAll(v.trim().tokenize())
+    }
+    for (String tok : allTokens) {
+        def optName = tok.contains('=') ? tok.substring(0, tok.indexOf('=')) : tok
+        if (optName in aotForbiddenOpts || aotForbiddenPrefixes.any { tok.startsWith(it) }) return tok
+    }
+    return null
+}
+
+def extractAotCreateFlags = { List<String> launchArgs ->
+    def twoToken = ['--add-modules', '--enable-native-access', '-p', '--module-path'] as Set
+    def kept = []
+    for (int i = 0; i < launchArgs.size(); i++) {
+        String arg = launchArgs[i]
+        if (arg in twoToken) {
+            kept << arg
+            if (i + 1 < launchArgs.size()) kept << launchArgs[++i]
+        } else if (arg == '--enable-preview' || arg.startsWith('--add-modules=') || arg.startsWith('--enable-native-access=') ||
+                arg.startsWith('--module-path=') || arg.startsWith('-Xms') || arg.startsWith('-Xmx') ||
+                arg.startsWith('-XX:+Use') || arg.startsWith('-XX:-Use') ||
+                arg.startsWith('-XX:MaxRAMPercentage=') || arg.startsWith('-XX:InitialRAMPercentage=') ||
+                arg.startsWith('-XX:ObjectAlignmentInBytes=')) {
+            kept << arg
+        }
+    }
+    return kept
+}
+
+def prepareAotJarClasspath = { List<File> cpEntries ->
+    def jars = []
+    def cpJarNames = new LinkedHashSet<String>()
+    cpEntries.eachWithIndex { File entry, int index ->
+        if (entry == null || !entry.exists()) return
+        if (entry.isFile()) {
+            jars << entry
+            return
+        }
+        if (!entry.isDirectory()) return
+        def rootPath = entry.toPath().toAbsolutePath().normalize()
+        def files = []
+        Files.walk(rootPath).withCloseable { s -> s.filter { Files.isRegularFile(it) }.forEach { files << it } }
+        if (files.isEmpty()) return
+        files.sort { a, b ->
+            rootPath.relativize(a).toString().replace('\\', '/') <=> rootPath.relativize(b).toString().replace('\\', '/')
+        }
+        def md = java.security.MessageDigest.getInstance('SHA-256')
+        files.each { p ->
+            def rel = rootPath.relativize(p).toString().replace('\\', '/')
+            def relBytes = rel.getBytes('UTF-8')
+            def content = Files.readAllBytes(p)
+            md.update("E:${relBytes.length}:${rel}:${content.length}:".getBytes('UTF-8'))
+            md.update(content)
+            md.update("\n".getBytes('UTF-8'))
+        }
+        def dirSha = md.digest().encodeHex().toString().take(24)
+        def outJar = new File(aotCpDir, "${index}-${dirSha}.jar")
+        if (!outJar.isFile() || outJar.length() == 0) {
+            aotCpDir.mkdirs()
+            def tmpJar = new File(aotCpDir, "${outJar.name}.tmp.${ProcessHandle.current().pid()}.${System.nanoTime()}")
+            try {
+                new java.util.zip.ZipOutputStream(new FileOutputStream(tmpJar)).withCloseable { zos ->
+                    def dirs = new TreeSet<String>()
+                    files.each { p ->
+                        def rel = rootPath.relativize(p).toString().replace('\\', '/')
+                        int slash = rel.indexOf('/')
+                        while (slash > 0) {
+                            dirs.add(rel.substring(0, slash + 1))
+                            slash = rel.indexOf('/', slash + 1)
+                        }
+                    }
+                    dirs.each { String d ->
+                        def de = new java.util.zip.ZipEntry(d)
+                        de.setTime(0L)
+                        de.setMethod(java.util.zip.ZipEntry.STORED)
+                        de.setSize(0L)
+                        de.setCompressedSize(0L)
+                        de.setCrc(0L)
+                        zos.putNextEntry(de)
+                        zos.closeEntry()
+                    }
+                    files.each { p ->
+                        def rel = rootPath.relativize(p).toString().replace('\\', '/')
+                        def ze = new java.util.zip.ZipEntry(rel)
+                        ze.setTime(0L)
+                        zos.putNextEntry(ze)
+                        zos.write(Files.readAllBytes(p))
+                        zos.closeEntry()
+                    }
+                }
+                if (!outJar.isFile() || outJar.length() == 0L) {
+                    try {
+                        Files.move(tmpJar.toPath(), outJar.toPath(),
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                                java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                    } catch (Exception ignored) {
+                        if (!outJar.isFile() || outJar.length() == 0L) {
+                            Files.move(tmpJar.toPath(), outJar.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                        }
+                    }
+                }
+            } finally {
+                if (tmpJar.exists()) tmpJar.delete()
+            }
+        }
+        jars << outJar
+        cpJarNames << outJar.name
+    }
+    return [jars: jars, cpJarNames: cpJarNames]
+}
+
+def computeAotStamp = { Map jvmInfo, List<File> jarEntries, List<String> aotFlags ->
+    def md = java.security.MessageDigest.getInstance('SHA-256')
+    md.update("JVM:${jvmInfo.fingerprint}\n".getBytes('UTF-8'))
+    jarEntries.each { File jar -> md.update("JAR:${jar.absolutePath}:${jar.length()}:${jar.lastModified()}\n".getBytes('UTF-8')) }
+    aotFlags.each { String flag -> md.update("FLAG:${flag}\n".getBytes('UTF-8')) }
+    return md.digest().encodeHex().toString().take(32)
+}
+
+def pruneAotCache = { File keepAotFile, Set<String> keepCpJars ->
+    if (!aotDir.isDirectory()) return
+    (aotDir.listFiles() ?: []).findAll {
+        it.isFile() && (it.name.contains('.aotconf') || it.name.contains('.aot.tmp'))
+    }.each { it.delete() }
+    def aotFiles = (aotDir.listFiles() ?: []).findAll { it.isFile() && it.name.endsWith('.aot') }
+    aotFiles.sort { File a, File b ->
+        int pa = (keepAotFile != null && a.name == keepAotFile.name) ? 0 : 1
+        int pb = (keepAotFile != null && b.name == keepAotFile.name) ? 0 : 1
+        pa != pb ? (pa <=> pb) : ((b.lastModified() <=> a.lastModified()) ?: (a.name <=> b.name))
+    }
+    def kept = aotFiles.take(2)
+    def keptStamps = kept.collect { it.name.replaceFirst(/\.aot$/, '') } as Set
+    aotFiles.drop(2).each { it.delete() }
+    (aotDir.listFiles() ?: []).findAll { it.isFile() && it.name.endsWith('.cp') }.each { File cpMeta ->
+        if (!(cpMeta.name.replaceFirst(/\.cp$/, '') in keptStamps)) cpMeta.delete()
+    }
+    def referencedJars = new HashSet<String>(keepCpJars ?: [])
+    keptStamps.each { String st ->
+        def meta = new File(aotDir, "${st}.cp")
+        if (meta.isFile()) referencedJars.addAll(meta.getText('UTF-8').readLines().collect { it.trim() }.findAll { it })
+    }
+    if (aotCpDir.isDirectory()) {
+        (aotCpDir.listFiles() ?: []).findAll { it.isFile() && !(it.name in referencedJars) }.each { it.delete() }
+    }
+}
+
+def prepareShardAot = { Test task, String javaExec, List<File> cpEntries, List<String> launchArgs ->
+    String mode = resolveGherkinAot()
+    if (mode == 'false' || inCiEnv) return null
+    def jvmInfo = jvmVersionInfo(javaExec)
+    if (jvmInfo.major < 24) {
+        if (mode == 'true') task.logger.lifecycle("gauntlet: gherkin.aot=true skipped (JVM major ${jvmInfo.major} < 24)")
+        return null
+    }
+    def incompat = aotIncompatibleFlag(launchArgs, task)
+    if (incompat != null) {
+        if (mode == 'true') task.logger.lifecycle("gauntlet: gherkin.aot=true skipped (incompatible JVM flag: ${incompat})")
+        return null
+    }
+    def packed = prepareAotJarClasspath(cpEntries)
+    if (!packed.jars) return null
+    def createFlags = extractAotCreateFlags(launchArgs)
+    def stamp = computeAotStamp(jvmInfo, packed.jars, createFlags)
+    def aotFile = new File(aotDir, "${stamp}.aot")
+    boolean reuse = aotFile.isFile() && aotFile.length() > 0
+    def aotConf = reuse ? null : new File(aotDir, "${stamp}.aotconf.${ProcessHandle.current().pid()}")
+    aotDir.mkdirs()
+    return [stamp: stamp, aotFile: aotFile, aotConf: aotConf, reuse: reuse,
+            jarPaths: packed.jars.collect { it.absolutePath }, cpJarNames: packed.cpJarNames, createFlags: createFlags]
+}
+
+def finalizeShardAot = { Map plan, Test task, String javaExec ->
+    if (plan == null) return
+    if (plan.reuse) {
+        def meta = new File(aotDir, "${plan.stamp}.cp")
+        if (!meta.isFile()) meta.setText(plan.cpJarNames.join('\n') + '\n', 'UTF-8')
+        pruneAotCache(plan.aotFile as File, plan.cpJarNames as Set<String>)
+        return
+    }
+    File conf = plan.aotConf as File
+    if (conf == null || !conf.isFile() || conf.length() == 0) {
+        conf?.delete()
+        task.logger.lifecycle('gauntlet: JVM AOTCache creation skipped (no AOTConfiguration recorded)')
+        return
+    }
+    File aotTmp = new File(aotDir, "${plan.stamp}.aot.tmp.${ProcessHandle.current().pid()}")
+    try {
+        def cmd = [javaExec] + (plan.createFlags as List<String>) +
+                ['-XX:AOTMode=create', "-XX:AOTConfiguration=${conf.absolutePath}",
+                 "-XX:AOTCache=${aotTmp.absolutePath}", '-cp', (plan.jarPaths as List<String>).join(File.pathSeparator)]
+        def pb = new ProcessBuilder(cmd.collect { it.toString() }).directory(task.workingDir).redirectErrorStream(true)
+        pb.environment().clear()
+        task.environment.each { k, v -> if (k != null && v != null) pb.environment().put(k.toString(), v.toString()) }
+        def proc = pb.start()
+        proc.outputStream.close()
+        def out = proc.inputStream.getText('UTF-8')
+        int exit = proc.waitFor()
+        if (exit == 0 && aotTmp.isFile() && aotTmp.length() > 0) {
+            File target = plan.aotFile as File
+            try {
+                Files.move(aotTmp.toPath(), target.toPath(),
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            } catch (Exception ignored) {
+                Files.move(aotTmp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+            new File(aotDir, "${plan.stamp}.cp").setText(plan.cpJarNames.join('\n') + '\n', 'UTF-8')
+            pruneAotCache(target, plan.cpJarNames as Set<String>)
+            task.logger.lifecycle(String.format(Locale.ROOT,
+                    'gauntlet: built JVM AOTCache %s (%.1f MB)', target.name, target.length() / (1024.0 * 1024.0)))
+        } else {
+            def first = out.readLines().find { it.trim() } ?: ''
+            task.logger.lifecycle("gauntlet: JVM AOTCache creation skipped (exit ${exit}${first ? ': ' + first : ''})")
+        }
+    } catch (Exception e) {
+        task.logger.lifecycle("gauntlet: JVM AOTCache creation skipped (${e.message})")
+    } finally {
+        if (aotTmp.exists()) aotTmp.delete()
+        if (conf.exists()) conf.delete()
+    }
+}
+
+g.putAll([
+        gateJavaHome     : gateJavaHome,
+        gateJavaVersion  : gateJavaVersion,
+        javaBin          : javaBin,
+        jvmVersionInfo   : jvmVersionInfo,
+        resolveJvmArgFile: resolveJvmArgFile,
+        prepareShardAot  : prepareShardAot,
+        finalizeShardAot : finalizeShardAot,
+        gateJavaBin      : gateJavaBin,
+        gateJvmOf        : gateJvmOf,
+        gateJava         : gateJava,
+])
