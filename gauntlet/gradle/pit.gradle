@@ -1,0 +1,575 @@
+import java.nio.file.Files
+import java.security.MessageDigest
+
+def g = project.ext.__gauntlet
+def configFile = g.configFile
+def setting = g.setting
+def hostSetting = g.hostSetting
+def resolvePitThreads = g.resolvePitThreads
+def resolvePitHistory = g.resolvePitHistory
+def resolvePitMethodImpact = g.resolvePitMethodImpact
+def pitImpact = g.pitImpact
+def warnCeiling = g.warnCeiling
+def listSetting = g.listSetting
+def scope = g.scope
+def testInputs = g.testInputs
+def testEnvKeys = g.testEnvKeys
+def freshMutantRunNonce = g.freshMutantRunNonce
+def declareInputs = g.declareInputs
+def basePackage = g.basePackage
+def excludedClassGlobs = g.excludedClassGlobs
+def tools = g.tools
+def sourceUtf8 = g.sourceUtf8
+def skippedByTheKit = g.skippedByTheKit
+def buildDirFile = g.buildDirFile
+def javaBin = g.javaBin
+def gateJavaBin = g.gateJavaBin
+def jvmVersionInfo = g.jvmVersionInfo
+def gitPaths = g.gitPaths
+def mergeBase = g.mergeBase
+def scopeProblem = g.scopeProblem
+def changedFiles = g.changedFiles
+def mainSourceRoots = g.mainSourceRoots
+def changedClassGlobs = g.changedClassGlobs
+def changedClassProblems = g.changedClassProblems
+def requireChangedClasses = g.requireChangedClasses
+
+// ------------------------------------------------------------------------------ mutation testing
+
+def hasMainCode = { ->
+    sourceSets.main.output.classesDirs.files.any { File dir ->
+        dir.isDirectory() && Files.walk(dir.toPath()).withCloseable { s -> s.anyMatch { it.toString().endsWith('.class') } }
+    } || mainSourceRoots().any { File dir ->
+        dir.isDirectory() && Files.walk(dir.toPath()).withCloseable { s ->
+            s.anyMatch { Files.isRegularFile(it) && it.toString().endsWith('.java') && it.fileName.toString() != 'module-info.java' }
+        }
+    }
+}.memoize()
+
+def changedTestImpactGlobs = { ->
+    if (scope == 'all' || scopeProblem() || !hasMainCode() || !basePackage) {
+        return []
+    }
+    def touched = ((gitPaths(['diff', '-z', '--relative', '--name-only', '--no-renames', mergeBase()]) ?: []) +
+            (changedFiles() ?: [])).unique()
+    if (!touched) {
+        return []
+    }
+    def testRoots = sourceSets.test.allSource.srcDirs.collect { it.toPath().toAbsolutePath().normalize() }
+    def inputPaths = testInputs.collect { file(it).toPath().toAbsolutePath().normalize() }
+    def testSideTouched = touched.any { String rel ->
+        def p = file(rel).toPath().toAbsolutePath().normalize()
+        inputPaths.any { p.startsWith(it) } || testRoots.any { p.startsWith(it) }
+    }
+    // Fail-closed (owner decision 2026-11-28): which production classes a changed unit test, test helper or test input
+    // still checks cannot be derived from the current bytecode alone - an assertion removed from the test, a helper the
+    // test calls, an implementation loaded through ServiceLoader or reflection all leave no trace in the changed test's
+    // constant pool. Every class of the base package is mutated.
+    testSideTouched ? ["${basePackage}.*".toString()] : []
+}.memoize()
+
+def pitTargetClassGlobs = { ->
+    def mainGlobs = changedClassGlobs() ?: []
+    def testGlobs = changedTestImpactGlobs() ?: []
+    (mainGlobs + testGlobs).unique()
+}
+
+def pitHistoryInCi = g.inCiEnv
+def pitHistoryDir = buildDirFile('gauntlet/pit-history')
+def hasNonJavaOrBuildChanges = { ->
+    if (scope == 'all' || scopeProblem()) {
+        return false
+    }
+    def touched = ((gitPaths(['diff', '-z', '--relative', '--name-only', '--no-renames', mergeBase()]) ?: []) +
+            (changedFiles() ?: [])).unique()
+    if (!touched) {
+        return false
+    }
+    def resRoots = sourceSets.main.resources.srcDirs.collect { it.toPath().toAbsolutePath().normalize() }
+    def nonJavaDirs = ['src/main/kotlin', 'src/main/groovy', 'src/main/scala', 'gradle', 'buildSrc']
+            .collect { file(it).toPath().toAbsolutePath().normalize() }
+    def buildFiles = ['build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts',
+                      'gradle.properties'] as Set
+    touched.any { String rel ->
+        def norm = rel.replace('\\', '/')
+        if (norm in buildFiles) {
+            return true
+        }
+        def p = file(rel).toPath().toAbsolutePath().normalize()
+        resRoots.any { p.startsWith(it) } || nonJavaDirs.any { p.startsWith(it) }
+    }
+}.memoize()
+def pitMethodImpactEnabled = { -> !pitHistoryInCi && scope != 'all' && resolvePitMethodImpact() }
+def pitMethodImpactActive = { ->
+    pitMethodImpactEnabled() && !scopeProblem() && basePackage &&
+            changedTestImpactGlobs().isEmpty() && !hasNonJavaOrBuildChanges() &&
+            !(changedClassGlobs() ?: []).isEmpty() && changedClassProblems().isEmpty()
+}
+
+def updatePitDigestWithTree = { MessageDigest md, File root ->
+    if (root == null || !root.exists()) {
+        md.update("MISSING\n".getBytes('UTF-8'))
+        return
+    }
+    if (root.isFile()) {
+        md.update("FILE:${root.name}:".getBytes('UTF-8'))
+        md.update(root.bytes)
+        md.update("\n".getBytes('UTF-8'))
+        return
+    }
+    def rootPath = root.toPath().toAbsolutePath().normalize()
+    def entries = []
+    Files.walk(rootPath).withCloseable { stream ->
+        stream.filter { Files.isRegularFile(it) }.forEach { entries << it }
+    }
+    entries.sort { a, b -> rootPath.relativize(a).toString() <=> rootPath.relativize(b).toString() }
+    entries.each { p ->
+        md.update("ENTRY:${rootPath.relativize(p).toString().replace('\\', '/')}:".getBytes('UTF-8'))
+        md.update(Files.readAllBytes(p))
+        md.update("\n".getBytes('UTF-8'))
+    }
+}
+
+def outerOf = { String internalName ->
+    if (!internalName) return null
+    int dollar = internalName.indexOf('$')
+    dollar >= 0 ? internalName.substring(0, dollar) : internalName
+}
+
+def parseTestClassRefs = { File classFile ->
+    def input = new DataInputStream(new ByteArrayInputStream(classFile.bytes))
+    try {
+        if (input.readInt() != (int) 0xCAFEBABEL) {
+            return [error: true]
+        }
+        input.skipBytes(4)
+        int cpCount = input.readUnsignedShort()
+        def utf8 = [:]
+        def classNameIdx = [:]
+        for (int idx = 1; idx < cpCount; idx++) {
+            int tag = input.readUnsignedByte()
+            if (tag == 1) {
+                utf8[idx] = input.readUTF()
+            } else if (tag == 7) {
+                classNameIdx[idx] = input.readUnsignedShort()
+            } else if (tag in [5, 6]) {
+                input.skipBytes(8)
+                idx++
+            } else if (tag in [3, 4, 9, 10, 11, 12, 17, 18]) {
+                input.skipBytes(4)
+            } else if (tag == 15) {
+                input.skipBytes(3)
+            } else if (tag in [8, 16, 19, 20]) {
+                input.skipBytes(2)
+            } else {
+                return [error: true]
+            }
+        }
+        input.skipBytes(2)
+        int thisClassIdx = input.readUnsignedShort()
+        String internalName = utf8[classNameIdx[thisClassIdx]]
+        if (!internalName) {
+            return [error: true]
+        }
+        String selfOuter = outerOf(internalName)
+        def refs = new HashSet<String>()
+        def dotCandidates = new HashSet<String>()
+        boolean selfGlobal = false
+        classNameIdx.values().each { int nameIdx ->
+            String raw = utf8[nameIdx]
+            if (!raw) return
+            String cleaned = raw.replaceFirst(/^\[+/, '')
+            if (cleaned.startsWith('L') && cleaned.endsWith(';')) {
+                cleaned = cleaned.substring(1, cleaned.length() - 1)
+            }
+            String o = outerOf(cleaned)
+            if (o && o != selfOuter) refs.add(o)
+        }
+        def descPattern = java.util.regex.Pattern.compile('L([A-Za-z0-9_$/]+);')
+        utf8.values().each { String s ->
+            if (!s) return
+            if (s == 'Lorg/springframework/boot/test/context/TestConfiguration;' ||
+                    s == 'Lorg/springframework/context/annotation/Configuration;') {
+                selfGlobal = true
+            }
+            if (s.indexOf('L') >= 0 && s.indexOf(';') >= 0) {
+                def m = descPattern.matcher(s)
+                while (m.find()) {
+                    String o = outerOf(m.group(1))
+                    if (o && o != selfOuter) refs.add(o)
+                }
+            }
+            if (s.indexOf('.') > 0 && s.indexOf('/') < 0 && s.indexOf(' ') < 0 && s.length() <= 256) {
+                int hash = s.indexOf('#')
+                String base = hash > 0 ? s.substring(0, hash) : s
+                String cand = outerOf(base.replace('.', '/'))
+                if (cand && cand != selfOuter) dotCandidates.add(cand)
+            }
+        }
+        return [error: false, internalName: internalName, selfOuter: selfOuter,
+                refs: refs, dotCandidates: dotCandidates, selfGlobal: selfGlobal]
+    } catch (Exception ignored) {
+        return [error: true]
+    }
+}
+
+def computePitEnvStamp = { Task pitTask ->
+    def md = MessageDigest.getInstance('SHA-256')
+    def pitJava = pitTask.jvmPath.getOrNull()?.asFile?.absolutePath ?:
+            (pitTask.javaLauncher.getOrNull()?.executablePath?.asFile?.absolutePath ?: (pitTask.executable ?: gateJavaBin()))
+    md.update("JVM:${jvmVersionInfo(pitJava).fingerprint}\n".getBytes('UTF-8'))
+    def pitExt = project.extensions.findByName('pitest')
+    def pv = pitExt?.pitestVersion?.getOrNull() ?: setting('pit.version', '1.22.1')
+    def jv = pitExt?.junit5PluginVersion?.getOrNull() ?: setting('pit.junit5PluginVersion', '1.2.3')
+    md.update("VER:${pv}|${jv}|${pitTask.mutationEngine.getOrNull() ?: ''}|${pitTask.fullMutationMatrix.getOrElse(false)}|${pitTask.detectInlinedCode.getOrElse(false)}\n".getBytes('UTF-8'))
+    [mutators: pitTask.mutators, excludedGroups: pitTask.excludedGroups, includedGroups: pitTask.includedGroups,
+     excludedClasses: pitTask.excludedClasses, excludedTestClasses: pitTask.excludedTestClasses,
+     excludedMethods: pitTask.excludedMethods, includedTestMethods: pitTask.includedTestMethods,
+     targetTests: pitTask.targetTests, avoidCallsTo: pitTask.avoidCallsTo].each { k, prop ->
+        md.update("SET:${k}=${(prop.getOrElse([] as Set) as List).collect { it.toString() }.sort().join(',')}\n".getBytes('UTF-8'))
+    }
+    md.update("FEAT:${(pitTask.features.getOrElse([]) as List).join(',')}\n".getBytes('UTF-8'))
+    md.update("IMPACT_TSV:${pitImpact.computeUnchangedTsvDigest(pitMethodImpactEnabled())}\n".getBytes('UTF-8'))
+    pitTask.pluginConfiguration.getOrElse([:]).sort { it.key }.each { k, v -> md.update("PCFG:${k}=${v}\n".getBytes('UTF-8')) }
+    (pitTask.childProcessJvmArgs.getOrElse([]) as List).each { md.update("CJVM:${it}\n".getBytes('UTF-8')) }
+    (pitTask.mainProcessJvmArgs.getOrElse([]) as List).each { md.update("MJVM:${it}\n".getBytes('UTF-8')) }
+    (pitTask.jvmArgs ?: []).each { md.update("PJVM:${it}\n".getBytes('UTF-8')) }
+    pitTask.jvmArgumentProviders.each { provider ->
+        try {
+            provider.asArguments().each { md.update("PPROV:${it}\n".getBytes('UTF-8')) }
+        } catch (Exception ignored) {
+            md.update("PPROV_ERR:${freshMutantRunNonce}\n".getBytes('UTF-8'))
+        }
+    }
+    pitTask.systemProperties.sort { it.key.toString() }.each { k, v -> md.update("PSYS:${k}=${v}\n".getBytes('UTF-8')) }
+    gradle.startParameter.systemPropertiesArgs.sort { it.key }.each { k, v -> md.update("CLID:${k}=${v}\n".getBytes('UTF-8')) }
+    def testTask = tasks.findByName('test')
+    if (testTask instanceof Test) {
+        (testTask.jvmArgs ?: []).each { md.update("TJVM:${it}\n".getBytes('UTF-8')) }
+        testTask.systemProperties.sort { it.key.toString() }.each { k, v -> md.update("TSYS:${k}=${v}\n".getBytes('UTF-8')) }
+    }
+    def hostEnv = System.getenv()
+    def trackedEnv = new TreeSet<String>(['_JAVA_OPTIONS', 'JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS'] + testEnvKeys)
+    [pitTask.environment, (testTask instanceof Test ? testTask.environment : [:])].each { Map envMap ->
+        envMap.keySet().each { rawKey ->
+            def k = rawKey?.toString()
+            if (k != null && (k ==~ /^(TEST_|SPRING_|TESTCONTAINERS_|GAUNTLET_|JUNIT_).*/ ||
+                    Objects.toString(envMap[rawKey], null) != hostEnv.get(k))) {
+                trackedEnv.add(k)
+            }
+        }
+        hostEnv.keySet().each { String k -> if (!envMap.containsKey(k)) trackedEnv.add(k) }
+    }
+    trackedEnv.each { String k ->
+        def pvEnv = pitTask.environment.containsKey(k) ? "SET=${pitTask.environment[k] ?: ''}" : 'UNSET'
+        def tvEnv = (testTask instanceof Test && testTask.environment.containsKey(k)) ? "SET=${testTask.environment[k] ?: ''}" : 'UNSET'
+        def hvEnv = hostEnv.containsKey(k) ? "SET=${hostEnv[k] ?: ''}" : 'UNSET'
+        md.update("ENV:${k}:${pvEnv}|${tvEnv}|${hvEnv}\n".getBytes('UTF-8'))
+    }
+    sourceSets.test.runtimeClasspath.files.findAll { it.isFile() }.sort { it.canonicalPath }.each { File jar ->
+        md.update("JAR:${jar.canonicalPath}:${jar.length()}:${jar.lastModified()}\n".getBytes('UTF-8'))
+    }
+    md.update("MAIN_CLASSES\n".getBytes('UTF-8'))
+    sourceSets.main.output.classesDirs.files.sort { it.canonicalPath }.each { File dir ->
+        updatePitDigestWithTree(md, dir)
+    }
+    md.update("MAIN_RES\n".getBytes('UTF-8'))
+    updatePitDigestWithTree(md, sourceSets.main.output.resourcesDir)
+    md.update("TEST_RES\n".getBytes('UTF-8'))
+    updatePitDigestWithTree(md, sourceSets.test.output.resourcesDir)
+    testInputs.each { String path ->
+        md.update("TEST_INPUT:${path}\n".getBytes('UTF-8'))
+        updatePitDigestWithTree(md, file(path))
+    }
+    def classesByOuter = new TreeMap<String, List<Map>>()
+    def parsedClasses = []
+    def unparsedClasses = []
+    def nestedClasses = []
+    sourceSets.test.output.classesDirs.files.findAll { it.isDirectory() }.sort { it.canonicalPath }.each { File dir ->
+        def rootPath = dir.toPath().toAbsolutePath().normalize()
+        def files = []
+        Files.walk(rootPath).withCloseable { s -> s.filter { Files.isRegularFile(it) && it.toString().endsWith('.class') }.forEach { files << it } }
+        files.sort { a, b -> rootPath.relativize(a).toString() <=> rootPath.relativize(b).toString() }
+        files.each { p ->
+            def f = p.toFile()
+            def rel = rootPath.relativize(p).toString().replace('\\', '/')
+            def info = parseTestClassRefs(f)
+            if (info.error) {
+                unparsedClasses << [rel: rel, file: f]
+            } else {
+                parsedClasses << info
+                classesByOuter.computeIfAbsent(info.selfOuter, { [] }).add([rel: rel, file: f])
+                if (rel.contains('$') || info.internalName.contains('$')) {
+                    nestedClasses << [rel: rel, outer: info.selfOuter, file: f]
+                }
+            }
+        }
+    }
+    def sharedOuters = new TreeSet<String>()
+    parsedClasses.each { info ->
+        if (info.selfGlobal) sharedOuters.add(info.selfOuter)
+        info.refs.each { String r -> if (classesByOuter.containsKey(r)) sharedOuters.add(r) }
+        info.dotCandidates.each { String r -> if (classesByOuter.containsKey(r)) sharedOuters.add(r) }
+    }
+    def testResDir = sourceSets.test.output.resourcesDir
+    def servicesDir = testResDir != null ? new File(testResDir, 'META-INF/services') : null
+    if (servicesDir != null && servicesDir.isDirectory()) {
+        (servicesDir.listFiles() ?: []).findAll { it.isFile() }.sort { it.name }.each { File sf ->
+            sf.getText('UTF-8').readLines().each { String line ->
+                def cleaned = line.replaceFirst(/#.*/, '').trim()
+                if (cleaned) {
+                    def cand = outerOf(cleaned.replace('.', '/'))
+                    if (cand && classesByOuter.containsKey(cand)) sharedOuters.add(cand)
+                }
+            }
+        }
+    }
+    sharedOuters.each { String outer ->
+        classesByOuter[outer].sort { it.rel }.each { item ->
+            md.update("SHARED:${item.rel}:".getBytes('UTF-8'))
+            md.update(item.file.bytes)
+            md.update("\n".getBytes('UTF-8'))
+        }
+    }
+    nestedClasses.findAll { !sharedOuters.contains(it.outer) }.sort { it.rel }.each { item ->
+        md.update("NESTED:${item.rel}:".getBytes('UTF-8'))
+        md.update(item.file.bytes)
+        md.update("\n".getBytes('UTF-8'))
+    }
+    unparsedClasses.sort { it.rel }.each { item ->
+        md.update("UNPARSED:${item.rel}:".getBytes('UTF-8'))
+        md.update(item.file.bytes)
+        md.update("\n".getBytes('UTF-8'))
+    }
+    return md.digest().encodeHex().toString().take(32)
+}
+
+def reportHasVolatileVerdict = { File report ->
+    if (report == null || !report.isFile()) {
+        return false
+    }
+    def volatilePat = java.util.regex.Pattern.compile(/\bstatus\s*=\s*['"](?:TIMED_OUT|MEMORY_ERROR)['"]/)
+    report.withReader('UTF-8') { r ->
+        String line
+        while ((line = r.readLine()) != null) {
+            if ((line.contains('TIMED_OUT') || line.contains('MEMORY_ERROR')) && volatilePat.matcher(line).find()) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+def purgeVolatilePitHistory = { File report ->
+    if (pitHistoryDir.isDirectory() && reportHasVolatileVerdict(report)) {
+        (pitHistoryDir.listFiles() ?: []).findAll {
+            it.isFile() && it.name.endsWith('.bin')
+        }.each { it.delete() }
+    }
+}
+
+def pit = [applied: false]
+plugins.withId('info.solidsoft.pitest') {
+    pit.applied = true
+    pitest {
+        pitestVersion = setting('pit.version', '1.22.1')
+        junit5PluginVersion = setting('pit.junit5PluginVersion', '1.2.3')
+        // The plugin would add its own org.junit.platform:junit-platform-launcher to the test runtime classpath; when
+        // the JUnit version is managed by a BOM (Spring Boot) rather than declared literally it falls back to a
+        // hard-coded 1.x launcher, which cannot drive a JUnit 6 engine ("OutputDirectoryCreator not available") and
+        // breaks ./gradlew test. The project declares the launcher itself (testRuntimeOnly), BOM-aligned.
+        addJUnitPlatformLauncher = false
+        threads = resolvePitThreads()
+        mutators = listSetting('pit.mutators', 'DEFAULTS') as Set
+        outputFormats = ['XML', 'HTML'] as Set
+        timestampedReports = false
+        // Default plugin history (build/pitHistory.txt) stays off: a project-configured history is refused in doFirst
+        // below, before the kit wires its own fail-closed local history under build/gauntlet/pit-history/<stamp>.bin.
+        enableDefaultIncrementalAnalysis = false
+        excludedGroups = listSetting('pit.excludedGroups', 'no-mutate') as Set
+        // nested classes too, as JaCoCo (jacocoExcludes) and CrapGate (outer class name) already do
+        excludedClasses = excludedClassGlobs.collectMany { [it, it + '$*'] } as Set
+        // Uncle Bob's rule: every COVERED mutant is killed (PIT test strength). maxSurviving would also count
+        // uncovered mutants; uncovered code is policed by coverageThreshold (line coverage of mutated classes).
+        testStrengthThreshold = setting('pit.testStrengthThreshold', '100').toInteger()
+        coverageThreshold = setting('pit.coverageThreshold', '0').toInteger()
+        failWhenNoMutations = false
+        if (basePackage) {
+            targetClasses = ["${basePackage}.*".toString()] as Set
+            // must be explicit: by default the plugin uses targetClasses as targetTests, and with a changed-class
+            // scope that would exclude FooTest when mutating Foo - every mutant would look uncovered
+            targetTests = ["${basePackage}.*".toString()] as Set
+        }
+    }
+    def projectHistoryError = null
+    def kitHistoryFile = null
+    def kitHistoryImpactKey = null
+    def computeKitHistoryFile = { Task pitTask ->
+        def impactKey = pitImpact.computeUnchangedTsvDigest(pitMethodImpactEnabled())
+        if (kitHistoryFile != null && kitHistoryImpactKey == impactKey) {
+            return kitHistoryFile
+        }
+        def stamp = computePitEnvStamp(pitTask)
+        pitHistoryDir.mkdirs()
+        kitHistoryImpactKey = impactKey
+        kitHistoryFile = new File(pitHistoryDir, "${stamp}.bin")
+        return kitHistoryFile
+    }
+    gradle.taskGraph.whenReady { graph ->
+        def pitTask = tasks.findByName('pitest')
+        if (pitTask == null || !graph.hasTask(pitTask)) {
+            return
+        }
+        def flag = pitTask.enableDefaultIncrementalAnalysis.getOrElse(false)
+        def configured = [historyInputLocation: pitTask.historyInputLocation.present,
+                          historyOutputLocation: pitTask.historyOutputLocation.present,
+                          'enableDefaultIncrementalAnalysis (withHistory)': flag].findAll { it.value }.keySet()
+        if (configured) {
+            projectHistoryError = configured
+            [pitTask.historyInputLocation, pitTask.historyOutputLocation, pitTask.enableDefaultIncrementalAnalysis]*.finalizeValue()
+        } else if (!pitHistoryInCi && scope != 'all' && resolvePitHistory()) {
+            pitTask.historyOutputLocation.set(layout.file(providers.provider { computeKitHistoryFile(pitTask) }))
+        }
+    }
+    pitImpact.registerTask(pitMethodImpactActive)
+    tasks.named('pitest') { Task pitTask ->
+        group = 'gauntlet'
+        dependsOn 'gauntletScope'
+        mustRunAfter 'crapGate', 'dryGate', 'acceptanceTest'
+        finalizedBy 'pitSummary'
+        pitImpact.wirePitTask(pitTask, pitMethodImpactEnabled)
+        declareInputs(pitTask, testInputs, 'testInputs')
+        inputs.property('gauntletPitHistoryMode', providers.provider {
+            if (pitHistoryInCi) return 'ci-off'
+            if (scope == 'all') return 'all-off'
+            return resolvePitHistory() ? 'enabled' : 'disabled'
+        })
+        inputs.property('gauntletTestEnv', providers.provider {
+            if (!testEnvKeys) return 'none'
+            def md = MessageDigest.getInstance('SHA-256')
+            def host = System.getenv()
+            testEnvKeys.toSorted().unique().each { String k ->
+                def present = pitTask.environment.containsKey(k) || host.containsKey(k)
+                def val = pitTask.environment.containsKey(k) ? pitTask.environment[k] : host.get(k)
+                md.update("ENV:${k}:${present ? '1' : '0'}:${val ?: ''}\n".getBytes('UTF-8'))
+            }
+            md.digest().encodeHex().toString()
+        })
+        def staleReport = buildDirFile('reports/pitest/mutations.xml')
+        def pkg = basePackage
+        outputs.cacheIf { false }
+        outputs.upToDateWhen { !reportHasVolatileVerdict(staleReport) }
+        doFirst { Task task ->
+            boolean prevReportVolatile = reportHasVolatileVerdict(staleReport)
+            staleReport.delete()
+            if (!pkg) {
+                throw new GradleException('gauntlet: set basePackage in gauntlet/config/gauntlet.properties')
+            }
+            warnCeiling(task, ['--pit-threads', resolvePitThreads().toString()])
+            // The plugin hands PIT the class directories to mutate as one comma-separated list (--mutableCodePaths),
+            // and PIT splits it: under "/home/me/Acme, Inc" it found "No mutations" and the gate passed on nothing.
+            def split = mutableCodePaths.files.find { it.absolutePath.contains(',') }
+            if (split) {
+                throw new GradleException("gauntlet: PIT would read ${split} as two paths at its comma and find nothing " +
+                        "to mutate. Build from a directory without a comma in its path.")
+            }
+            // Refuse any project-configured PIT history before setting the kit's own fail-closed history, then fix
+            // all three properties so a project doFirst running later cannot override them.
+            boolean pitHistoryOn = resolvePitHistory()
+            boolean kitHistoryActive = !pitHistoryInCi && scope != 'all' && pitHistoryOn
+            def rawIn = historyInputLocation.orNull
+            def rawOut = historyOutputLocation.orNull
+            def lateFlag = Boolean.TRUE == enableDefaultIncrementalAnalysis.orNull
+            // historyOutputLocation (@OutputFile) and enableDefaultIncrementalAnalysis (@Input) are already finalized
+            // by Gradle before doFirst runs; detach @Internal historyInputLocation unless whenReady already locked it.
+            if (!projectHistoryError) {
+                historyInputLocation.set((File) null)
+            }
+            def lateMap = [historyInputLocation: (rawIn != null),
+                           'enableDefaultIncrementalAnalysis (withHistory)': lateFlag]
+            if (!kitHistoryActive) {
+                lateMap['historyOutputLocation'] = (rawOut != null)
+            } else if (!projectHistoryError) {
+                def expectedOut = computeKitHistoryFile(task)
+                def actualOut = rawOut?.asFile
+                if (actualOut == null || actualOut.canonicalPath != expectedOut.canonicalPath) {
+                    lateMap['historyOutputLocation'] = true
+                }
+            }
+            def history = projectHistoryError ?: lateMap.findAll { it.value }.keySet()
+            if (history) {
+                [historyInputLocation, historyOutputLocation, enableDefaultIncrementalAnalysis]*.finalizeValue()
+                throw new GradleException("gauntlet: PIT incremental analysis is configured for this build (" +
+                        "${history.join(', ')}): PIT would keep the verdicts of an earlier run, and a test weakened " +
+                        "since would keep its kills. Remove it from pitest { } and the pitest task - in the build script, a convention " +
+                        "plugin or an init script.")
+            }
+            if (pitHistoryInCi) {
+                logger.lifecycle('gauntlet: CI - PIT incremental history is not reused, every mutant runs')
+            } else if (!pitHistoryOn) {
+                pitHistoryDir.deleteDir()
+            } else if (scope != 'all') {
+                def historyFile = computeKitHistoryFile(task)
+                (pitHistoryDir.listFiles() ?: []).findAll { it.name != historyFile.name }.each {
+                    it.isDirectory() ? it.deleteDir() : it.delete()
+                }
+                if (prevReportVolatile) {
+                    historyFile.delete()
+                    logger.lifecycle('gauntlet: previous PIT run recorded TIMED_OUT or MEMORY_ERROR - not reusing PIT history')
+                } else if (historyFile.isFile() && historyFile.length() > 0 && !gradle.startParameter.rerunTasks) {
+                    historyInputLocation.set(historyFile)
+                }
+            }
+            [historyInputLocation, historyOutputLocation, enableDefaultIncrementalAnalysis]*.finalizeValue()
+        }
+        doLast {
+            purgeVolatilePitHistory(staleReport)
+        }
+        if (scope != 'all') {
+            // the changed types are known when the task is about to run (gauntletScope and the compiler ran)
+            targetClasses.set(providers.provider { pitTargetClassGlobs() as Set })
+            onlyIf { task ->
+                pitTargetClassGlobs() || changedClassProblems() || skippedByTheKit(task, 'no changed main class')
+            }
+            doFirst {
+                requireChangedClasses()   // a wrongly derived target would make PIT find "no mutations" and pass
+                def testGlobs = changedTestImpactGlobs()
+                if (testGlobs && !changedClassGlobs()) {
+                    logger.lifecycle("gauntlet: unit test files or test.inputs changed - running PIT on ${testGlobs.join(', ')}")
+                }
+            }
+        }
+    }
+}
+
+tasks.register('pitSummary', Exec) {
+    group = 'gauntlet'
+    description = 'Lists surviving, uncovered and unverified (RUN_ERROR) mutants and oversized files from the PIT ' +
+            'report; fails on a RUN_ERROR mutant outside config/pit-runerror-allowlist.txt.'
+    onlyIf { task -> scope == 'all' || pitTargetClassGlobs() || skippedByTheKit(task, 'no changed main class') }
+    doFirst {
+        purgeVolatilePitHistory(buildDirFile('reports/pitest/mutations.xml'))
+    }
+    executable javaBin
+    args sourceUtf8, "${tools}/PitSummary.java", '--report', buildDirFile('reports/pitest/mutations.xml').absolutePath,
+            '--max-per-file', setting('pit.maxMutationsPerFile', '100'),
+            '--allowlist', configFile('pit-runerror-allowlist.txt').absolutePath
+}
+
+tasks.register('mutationGate') {
+    group = 'gauntlet'
+    description = 'Mutation testing with PIT: every covered mutant in scope must be killed, and a RUN_ERROR mutant ' +
+            '(PIT counts it as detected, the tests never ran) only passes through config/pit-runerror-allowlist.txt.'
+    if (pit.applied) {
+        dependsOn 'pitest', 'pitSummary'
+    }
+    def applied = pit.applied
+    doLast {
+        if (!applied) {
+            throw new GradleException("mutationGate needs the PIT plugin: add id(\"info.solidsoft.pitest\") version \"1.19.0\" to plugins {}")
+        }
+    }
+}
+
+
+g.pit = pit

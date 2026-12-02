@@ -1,0 +1,278 @@
+import java.nio.file.Files
+import java.util.regex.Pattern
+
+def g = project.ext.__gauntlet
+def gauntletDir = g.gauntletDir
+def moduleName = g.moduleName
+def moduleProperties = g.moduleProperties
+def gauntletConfig = g.gauntletConfig
+def configFile = g.configFile
+def setting = g.setting
+def hostSources = g.hostSources
+def resolveGherkinShards = g.resolveGherkinShards
+def resolvePitThreads = g.resolvePitThreads
+def resolvePitHistory = g.resolvePitHistory
+def resolvePitMethodImpact = g.resolvePitMethodImpact
+def resolveGherkinAot = g.resolveGherkinAot
+def scope = g.scope
+def baseRef = g.baseRef
+def featuresPath = g.featuresPath
+def glue = g.glue
+def acceptanceInputs = g.acceptanceInputs
+def testInputs = g.testInputs
+def basePackage = g.basePackage
+def tools = g.tools
+def sourceUtf8 = g.sourceUtf8
+def skippedByTheKit = g.skippedByTheKit
+def buildDirFile = g.buildDirFile
+def javaBin = g.javaBin
+def gateJavaHome = g.gateJavaHome
+def gateJavaVersion = g.gateJavaVersion
+def gateJavaBin = g.gateJavaBin
+def gitMissing = g.gitMissing
+def mergeBase = g.mergeBase
+def scopeProblem = g.scopeProblem
+def changedFiles = g.changedFiles
+def scanTargets = g.scanTargets
+def compileEncoding = g.compileEncoding
+def sourceEncoding = g.sourceEncoding
+def changedSources = g.changedSources
+def pathList = g.pathList
+def relativeTo = g.relativeTo
+
+// ------------------------------------------------------------------------------ cheap checks first
+
+boolean inCi = Boolean.TRUE == g.inCiEnv
+
+tasks.register('gauntletInfo') {
+    group = 'gauntlet'
+    description = 'Prints which gauntlet files and settings this build uses.'
+    def activeSources = new ArrayList(hostSources.values()).unique()
+    def lines = [
+            "gauntlet dir : ${gauntletDir}",
+            "module       : ${moduleName ?: '(build at the repository root)'}",
+            "properties   : config/gauntlet.properties" + ((moduleProperties != null && moduleProperties.exists()) ?
+                    " + config/${moduleName}/gauntlet.properties (overlay)" : '') +
+                    (activeSources ? " + ${activeSources.join(', ')}" : ''),
+            "architecture : ${gauntletDir.toPath().relativize(configFile('architecture.properties').toPath())}",
+            "checkstyle   : ${gauntletDir.toPath().relativize(configFile('checkstyle.xml').toPath())}",
+            "pmd          : ${gauntletDir.toPath().relativize(configFile('pmd-ruleset.xml').toPath())}",
+            "allowlists   : ${gauntletDir.toPath().relativize(configFile('integrity-allowlist.txt').toPath())}, " +
+                    "${gauntletDir.toPath().relativize(configFile('crap-allowlist.txt').toPath())}, " +
+                    "${gauntletDir.toPath().relativize(configFile('pit-runerror-allowlist.txt').toPath())}",
+            "basePackage  : ${basePackage ?: '(not set)'}    glue: ${glue ?: '(not set)'}",
+            "cucumber     : ${setting('cucumber.version', '7.23.0')}    scope: ${scope}    baseRef: ${baseRef}",
+            "parallelism  : gherkin.shards=${resolveGherkinShards()}, pit.threads=${resolvePitThreads()}",
+            "accelerators : pit.history=${(!inCi && scope != 'all') ? resolvePitHistory() : 'false (' + (inCi ? 'CI' : 'scope=all') + ')'}, " +
+                    "pit.methodImpact=${(!inCi && scope != 'all') ? resolvePitMethodImpact() : 'false (' + (inCi ? 'CI' : 'scope=all') + ')'}, " +
+                    "gherkin.aot=${!inCi ? resolveGherkinAot() : 'false (CI)'}",
+            "features     : ${featuresPath}",
+            "acc. inputs  : ${acceptanceInputs ? acceptanceInputs.join(', ') : '(none)'}",
+            "test inputs  : ${testInputs ? testInputs.join(', ') : '(none)'}",
+            "tools        : PIT ${setting('pit.version', '1.22.1')}, ArchUnit ${setting('archunit.version', '1.5.1')}, " +
+                    "Checkstyle ${setting('checkstyle.version', '12.3.1')}, PMD ${setting('pmd.version', '7.27.0')}, " +
+                    "JaCoCo ${setting('jacoco.version', '0.8.15')}",
+            "gate JVM    : version=${gateJavaVersion ?: '(Gradle JVM)'}; home=${gateJavaHome ?: '(from toolchain)'}"]
+            .collect { it.toString() }
+    gauntletConfig.stringPropertyNames().findAll { it.startsWith('project.') }.sort().each { key ->
+        lines.add("${key} = ${gauntletConfig.getProperty(key)}".toString())
+    }
+    doLast {
+        lines.each { println it }
+        println "gate executable: ${gateJavaBin()}"
+    }
+}
+
+tasks.register('gauntletScope') {
+    group = 'gauntlet'
+    description = 'Prints the scope of the scoped checks; fails when scope=changed cannot tell what changed.'
+    doLast {
+        def problem = scopeProblem()
+        if (problem == gitMissing) {
+            throw new GradleException("gauntlet: ${problem} (no `git` could be started in ${projectDir}), so the changed " +
+                    "files are unknown. Put git on the PATH of this build - a running Gradle daemon keeps the PATH it was " +
+                    "started with - or run with -Pgauntlet.scope=all.")
+        }
+        if (problem) {
+            def branch = baseRef.contains('/') ? baseRef.substring(baseRef.indexOf('/') + 1) : baseRef
+            throw new GradleException("gauntlet: ${problem}, so the changed files are unknown. Fetch the base branch: " +
+                    "git fetch origin +refs/heads/${branch}:refs/remotes/origin/${branch} (a single-branch clone needs the " +
+                    "refspec; a shallow clone needs git fetch --unshallow origin first; CI needs full history: " +
+                    "GIT_DEPTH=0 / fetch-depth: 0). Or set baseRef in gauntlet/config/gauntlet.properties, or run " +
+                    "with -Pgauntlet.scope=all.")
+        }
+        def unreadable = (changedSources() ?: []).findAll { it.unreadable }*.path
+        if (unreadable) {
+            throw new GradleException("gauntlet: cannot read ${unreadable.join(', ')} as ${sourceEncoding()}, so the types the " +
+                    "changed sources declare are unknown. Declare the real source encoding where javac takes it from: " +
+                    "JavaCompile options.encoding (or -encoding in options.compilerArgs).")
+        }
+        logger.lifecycle('gauntlet scope: ' + (scope == 'all' ? 'whole codebase' :
+                "changed vs ${baseRef} (merge-base ${mergeBase().take(10)}): ${changedFiles().size()} file(s)"))
+    }
+}
+
+def integrityScanRoots = { Collection<File> dirs ->
+    def buildRoot = layout.buildDirectory.get().asFile.toPath().toAbsolutePath().normalize()
+    def kitRoot = gauntletDir.toPath().toAbsolutePath().normalize()
+    dirs.findAll { File d ->
+        def p = d.toPath().toAbsolutePath().normalize()
+        !p.startsWith(buildRoot) && !p.startsWith(kitRoot)
+    }.collect { it.absolutePath }.unique()
+}
+
+tasks.register('integrityCheck', Exec) {
+    group = 'gauntlet'
+    description = 'Finds disabled tests, coverage/mutation evasion, inline suppressions and gate tampering.'
+    executable javaBin
+    args sourceUtf8, "${tools}/IntegrityCheck.java", '--root', projectDir.absolutePath, '--features', featuresPath,
+            '--allowlist', configFile('integrity-allowlist.txt').absolutePath
+    doFirst {
+        // every source tree with the charset of the task that compiles it: a UTF-16 test tree read as UTF-8
+        // would hide @Disabled; pass the build's real sourceSets so extra source or resource roots are scanned too
+        def mainDirs = integrityScanRoots(sourceSets.main.java.srcDirs)
+        def testDirs = integrityScanRoots((sourceSets.test.java.srcDirs as List) + (sourceSets.archTest.java.srcDirs as List))
+        def accDirs = integrityScanRoots(sourceSets.acceptanceTest.java.srcDirs)
+        def resDirs = integrityScanRoots((sourceSets.main.resources.srcDirs as List) +
+                (sourceSets.test.resources.srcDirs as List) +
+                (sourceSets.acceptanceTest.resources.srcDirs as List) +
+                (sourceSets.archTest.resources.srcDirs as List))
+        args '--main-roots-file', pathList('integrity-main-roots', mainDirs),
+                '--test-roots-file', pathList('integrity-test-roots', testDirs),
+                '--acceptance-roots-file', pathList('integrity-acceptance-roots', accDirs),
+                '--resource-roots-file', pathList('integrity-resource-roots', resDirs),
+                '--encoding', sourceEncoding(),
+                '--test-encoding', compileEncoding('compileTestJava') ?: sourceEncoding(),
+                '--acceptance-encoding', compileEncoding('compileAcceptanceTestJava') ?: sourceEncoding()
+    }
+}
+
+// Checkstyle runs through its CLI on purpose: the Gradle checkstyle plugin would hook into `check`/`build`
+// and collide with a project's own Checkstyle setup.
+tasks.register('checkstyleGate', JavaExec) {
+    group = 'gauntlet'
+    description = 'Size and structure rules from gauntlet/config/checkstyle.xml (main sources in scope).'
+    dependsOn 'gauntletScope'
+    mustRunAfter 'integrityCheck'
+    classpath = configurations.gauntletCheckstyle
+    mainClass = 'com.puppycrawl.tools.checkstyle.Main'
+    systemProperty 'config_loc', configFile('checkstyle.xml').parentFile.absolutePath
+    // Checkstyle cannot parse a module descriptor (Gradle's own checkstyle plugin leaves module-info.java out for
+    // that reason), and stops with "found 0" when nothing is left to look at.
+    def descriptor = 'module-info.java'
+    def targets = { ->
+        scanTargets().findAll { target ->
+            target.isFile() ? target.name != descriptor : Files.walk(target.toPath()).withCloseable { paths ->
+                paths.anyMatch { Files.isRegularFile(it) && it.fileName.toString() != descriptor }
+            }
+        }
+    }
+    def report = buildDirFile('reports/checkstyle/gauntlet.xml')
+    args '-c', configFile('checkstyle.xml').absolutePath, '-f', 'xml', '-o', report.absolutePath,
+            '-x', '[/\\\\]' + Pattern.quote(descriptor) + '$'
+    // The CLI exits with the violation count, which the OS truncates to 8 bits (256 violations = exit 0),
+    // so the verdict comes from the XML report instead.
+    ignoreExitValue = true
+    def complaints = new ByteArrayOutputStream()     // stderr: where Checkstyle names a file it could not parse
+    errorOutput = complaints
+    onlyIf { task -> !targets().isEmpty() || skippedByTheKit(task, 'no Java source in scope') }
+    doFirst {
+        args targets()*.absolutePath
+        complaints.reset()
+        report.delete()
+        report.parentFile.mkdirs()
+    }
+    doLast {
+        def said = complaints.toString()
+        if (said.trim()) {
+            System.err.println(said.trim())
+        }
+        // One file Checkstyle cannot parse stops the whole run and leaves the report cut off.
+        def stopped = said =~ /(?m)^\S*CheckstyleException: Exception was thrown while processing (.+)$/
+        if (stopped.find()) {
+            def causes = said.readLines().findAll { it ==~ /Caused by: \S+: .+/ }
+            throw new GradleException("Checkstyle could not analyse ${relativePath(stopped.group(1))}" +
+                    (causes ? " (${causes.last().replaceFirst(/^Caused by: \S+: /, '')})" : '') + " and stopped there, so no " +
+                    "file is judged. Fix the file if it does not compile; if it does, Checkstyle " +
+                    "${setting('checkstyle.version', '12.3.1')} cannot read it (checkstyle.version in " +
+                    "gauntlet/config/gauntlet.properties).")
+        }
+        if (!report.exists()) {
+            throw new GradleException("Checkstyle did not produce ${report} - see the output above")
+        }
+        def files
+        try {
+            files = new groovy.xml.XmlSlurper().parse(report).file
+        } catch (org.xml.sax.SAXException ignored) {
+            throw new GradleException("Checkstyle did not finish ${report} - see the output above")
+        }
+        def violations = []
+        files.each { f ->
+            f.error.each { e ->
+                def check = e.@source.toString().tokenize('.').last().replaceAll(/Check$/, '')
+                violations << "[ERROR] ${f.@name}:${e.@line}: ${e.@message} [${check}]"
+            }
+        }
+        violations.each { println it }
+        if (violations) {
+            throw new GradleException("Checkstyle: ${violations.size()} violation(s) of gauntlet/config/checkstyle.xml")
+        }
+        println 'Checkstyle: OK'
+    }
+}
+
+// PMD through the same CLI as CPD, for the same reason as Checkstyle. It needs the compiled classes and their
+// dependencies (--aux-classpath) so that rules about types, overrides and resources can resolve symbols.
+// Suppressed violations (NOPMD, @SuppressWarnings("PMD...")) count as violations: rules are switched off
+// only by the human, in gauntlet/config/pmd-ruleset.xml. Suppressions declared there (rule properties
+// violationSuppressXPath and violationSuppressRegex, report types "xpath" and "regex") are that human decision and
+// do not count.
+tasks.register('pmdGate', JavaExec) {
+    group = 'gauntlet'
+    description = 'Anti-pattern rules from gauntlet/config/pmd-ruleset.xml (main sources in scope).'
+    dependsOn 'gauntletScope', 'classes'
+    mustRunAfter 'checkstyleGate'
+    classpath = configurations.gauntletCpd
+    mainClass = 'net.sourceforge.pmd.cli.PmdCli'
+    def report = buildDirFile('reports/pmd/gauntlet.xml')
+    args 'check', '--format', 'xml', '--report-file', report.absolutePath,
+            '--no-fail-on-violation', '--no-cache', '--no-progress', '--show-suppressed'
+    ignoreExitValue = true   // the verdict comes from the XML report, like checkstyleGate
+    onlyIf { task -> !scanTargets().isEmpty() || skippedByTheKit(task, 'no Java source in scope') }
+    doFirst {
+        // PMD splits every value of --rulesets, --dir and --relativize-paths-with at commas: under "/home/me/Acme, Inc"
+        // it loaded no rules, and a changed "Ledger,Copy.java" left it no file - "PMD: OK" on nothing. The ruleset and
+        // the sources go relative to the directory PMD starts in (the report then names the sources that way too),
+        // the sources as positional parameters after "--", which PMD takes whole.
+        args(['--rulesets', relativeTo(workingDir, configFile('pmd-ruleset.xml')),
+              '--use-version', "java-${java.targetCompatibility.majorVersion}".toString(), '--encoding', sourceEncoding()])
+        // the JDK's own classes (jrt-fs.jar of the JDK running PMD) explicitly, or PMD warns about guessing them
+        def jdk = javaLauncher.get().metadata.installationPath.asFile
+        args '--aux-classpath', (sourceSets.main.compileClasspath + sourceSets.main.output.classesDirs +
+                files(new File(jdk, 'lib/jrt-fs.jar'))).asPath
+        args(['--'] + scanTargets().collect { relativeTo(workingDir, it) })
+        report.delete()
+        report.parentFile.mkdirs()
+    }
+    doLast {
+        if (!report.exists()) {
+            throw new GradleException("PMD did not produce ${report} - see the output above")
+        }
+        def root = new groovy.xml.XmlSlurper().parse(report)
+        def violations = []
+        root.file.each { f ->
+            f.violation.each { v -> violations << "[ERROR] ${f.@name}:${v.@beginline}: ${v.text().trim()} [${v.@rule}]" }
+        }
+        def rulesetSuppressions = ['xpath', 'regex']
+        root.suppressedviolation.findAll { !(it.@suppressiontype.text() in rulesetSuppressions) }.each { s ->
+            violations << "[ERROR] ${s.@filename}: suppressed (${s.@suppressiontype}) - ${s.@msg} [suppression]"
+        }
+        root.error.each { e -> violations << "[ERROR] ${e.@filename}: PMD could not analyse the file - ${e.@msg} [error]" }
+        root.configerror.each { e -> violations << "[ERROR] rule ${e.@rule}: ${e.@msg} [ruleset]" }
+        violations.each { println it }
+        if (violations) {
+            throw new GradleException("PMD: ${violations.size()} violation(s) of gauntlet/config/pmd-ruleset.xml")
+        }
+        println 'PMD: OK'
+    }
+}

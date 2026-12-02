@@ -1,0 +1,13 @@
+# Human-approved integrity exceptions:   <path glob from project root>[:<line>]  <RULE-ID>   # reason
+# Rule IDs are printed by the integrity check (T1..T5 tests, M1..M3 main code, F1 features,
+# B1..B5 build scripts, P1 test properties), by the test census (T6: a test class that test or
+# archTest compiled but did not run; the path is its source file), by acceptanceCheck (F2: a scenario
+# a feature file defines did not run; the path is the feature file), and by gherkinMutants (F3: a
+# parameterless scenario has no Examples value to mutate; optional :<line> scopes the exemption to that
+# scenario only). Agents cannot edit this file.
+#
+# src/main/java/**/entity/*.java          M1   # Hibernate @Generated on DB-generated columns
+# build.gradle.kts                        B2   # excludeTags("slow") reviewed by a human
+# src/test/java/**/*SlowTest.java         T6   # the same slow tests: they run in the nightly build
+# src/acceptanceTest/resources/features/reports.feature  F2   # its @slow scenarios: nightly, as above
+# src/acceptanceTest/resources/features/health.feature:18  F3   # parameterless smoke check reviewed by a human

@@ -1,0 +1,835 @@
+# Gauntlet gate for pull requests and a nightly full run. Installed to .github/workflows/gauntlet.yml by gauntlet/install.sh.
+# start records project.* and gate.java.*; CI runs every guarded build in parallel via strategy.matrix on
+# ITS project Java and the tools on ITS gate Java (gauntlet/config/<module>/gauntlet.properties overlays the common
+# file, as in Gradle), then aggregates their verdicts into a single required status check named `gauntlet`.
+# Full unsharded runs (`schedule` and `workflow_dispatch` with `scope=all`) also publish the dedicated Check Run
+# `gauntlet (scope=all)` on the commit SHA, while `parity-run` + `parity` verify accelerated modes in isolated git
+# worktrees without sharing timeouts or build directories with the authoritative run.
+name: gauntlet
+
+on:
+  pull_request:
+  # Manual pre-release run: defaults to -Pgauntlet.scope=all (-Pgauntlet.gherkinShards=1) so a commit records the
+  # dedicated `gauntlet (scope=all)` release check run on its SHA without waiting for the nightly schedule.
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: 'Verification scope: all (full unsharded release check, default) or changed (diff against baseRef)'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - changed
+      parity:
+        description: 'Also run accelerated modes (sharded + scope=changed) and compare verdicts against full unsharded'
+        required: false
+        default: false
+        type: boolean
+  # Nightly safety net on the default branch: the whole of every guarded build (-Pgauntlet.scope=all), so a change the
+  # scope=changed narrowing of a pull request missed is found within a day. Times are UTC; move them as you like.
+  schedule:
+    - cron: '17 1 * * *'
+
+concurrency:
+  group: gauntlet-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      base_ref: ${{ steps.base.outputs.ref }}
+      java: ${{ steps.plan.outputs.java }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0                      # scope=changed needs the merge base with the base branch
+
+      - name: Resolve the base branch
+        id: base
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          base="$BASE_REF"
+          if [ -z "$base" ]; then
+            # the key ends where it ends for java.util.Properties in gauntlet.gradle: at `=`, `:` or blanks
+            base=$(sed -En 's#^[[:space:]]*baseRef([[:space:]]*[=:][[:space:]]*|[[:space:]]+)origin/##p' gauntlet/config/gauntlet.properties | tail -1 | tr -d '\r' | sed 's#[[:space:]]*$##')
+          fi
+          echo "ref=origin/${base:-main}" >> "$GITHUB_OUTPUT"
+          git fetch --no-tags origin "${base:-main}"
+
+      - name: Resolve the guarded builds and their Java versions
+        id: plan
+        env:
+          GAUNTLET_BASE_REF: ${{ steps.base.outputs.ref }}
+        run: |
+          props=gauntlet/config/gauntlet.properties
+          # Where a key ends for java.util.Properties, which reads these files in gauntlet.gradle: `=`, `:` or blanks.
+          assigns() { printf '^[[:space:]]*%s([[:space:]]*[=:][[:space:]]*|[[:space:]]+|$)' "$1"; }
+          # The last assignment of a key in a properties file; surrounding whitespace and a CR are not the value.
+          value() {
+            [ -f "$2" ] || return 0
+            sed -En "/$(assigns "$1")/{s###;h;}; \${x;p;}" "$2" | tr -d '\r' | sed 's#[[:space:]]*$##'
+          }
+          # A key the module's overlay assigns (even to nothing) wins over the common file, as in gauntlet.gradle.
+          setting() {
+            overlay="gauntlet/config/$2/gauntlet.properties"
+            if [ "$2" != . ] && [ -f "$overlay" ] && grep -Eq "$(assigns "$1")" "$overlay"; then
+              value "$1" "$overlay"
+            else
+              value "$1" "$props"
+            fi
+          }
+          # setup-java keeps ONE JDK per major version (JAVA_HOME_<major>_<ARCH>): a second version of the same major
+          # would silently replace the first one in every build. So the plan lets a major be written one way only.
+          # $1 = the setting, $2 = its build, $3 = the version as written; leaves the version setup-java gets in $spec.
+          jdks=()
+          asked=()
+          one_version='^[0-9][^[:space:]|]*$'
+          need_jdk() {
+            spec=${3#1.}                          # 1.8 is Java 8: setup-java takes only the new notation
+            if ! [[ $spec =~ $one_version ]]; then
+              echo "::error::$1 '$3' for '$2' is not one Java version: write a version that starts with its major - 17, 17.0.2, 17-ea (1.8 is read as 8) - not a range"
+              exit 1
+            fi
+            for i in "${!jdks[@]}"; do
+              [ "${jdks[$i]}" != "$spec" ] || return 0
+              if [ "${jdks[$i]%%[!0-9]*}" = "${spec%%[!0-9]*}" ]; then
+                echo "::error::Java ${spec%%[!0-9]*} is asked for as '${jdks[$i]}' (${asked[$i]}) and as '$spec' ($1 for '$2'): setup-java keeps one JDK per major version, so write Java ${spec%%[!0-9]*} one way in every project.java.version and gate.java.version"
+                exit 1
+              fi
+            done
+            jdks+=("$spec")
+            asked+=("$1 for '$2'")
+          }
+          # module is a comma-separated list of directories: an entry is trimmed and loses its slashes, as in the hooks.
+          builds=()
+          while IFS= read -r dir; do
+            builds+=("$dir")
+          done < <(value module "$props" | tr ',' '\n' | sed 's#^[[:space:]]*##; s#[[:space:]]*$##; s#^/*##; s#/*$##; /^$/d')
+          [ "${#builds[@]}" -gt 0 ] || builds=(.)
+          plan="$RUNNER_TEMP/gauntlet-plan"
+          shards_map="$RUNNER_TEMP/gauntlet-shards"
+          : > "$plan"
+          : > "$shards_map"
+          for dir in "${builds[@]}"; do
+            project=$(setting 'project\.java\.version' "$dir")
+            gate=$(setting 'gate\.java\.version' "$dir")
+            shards=$(setting 'gherkin\.shards' "$dir")
+            if [ -z "$project" ]; then
+              echo "::error::Set project.java.version for '$dir' in gauntlet/config/gauntlet.properties (or the module's overlay)"
+              exit 1
+            fi
+            gate=${gate:-$project}
+            need_jdk project.java.version "$dir" "$project"
+            project=$spec
+            need_jdk gate.java.version "$dir" "$gate"
+            printf '%s\t%s\t%s\n' "$dir" "$project" "$spec" >> "$plan"
+            printf '%s\t%s\n' "$dir" "$shards" >> "$shards_map"
+          done
+          # Every guarded build runs on every event (fail-closed, owner decision 2026-11-28): which builds a diff
+          # reaches is not decidable from paths - a build reads another through includeBuild, a project dependency,
+          # a declared test or acceptance input or a shared file. The builds run in parallel, so the wall time of a
+          # pull request is the slowest build's, not their sum.
+          cat "$plan"
+          matrix_json=$(python3 -I - "$plan" "$shards_map" <<'PY'
+          import json, re, sys
+          shards_by_dir = {}
+          with open(sys.argv[2], encoding="utf-8") as sf:
+              for raw in sf:
+                  parts = raw.rstrip("\r\n").split("\t", 1)
+                  if len(parts) == 2:
+                      shards_by_dir[parts[0]] = parts[1]
+          include = []
+          with open(sys.argv[1], encoding="utf-8") as pf:
+              for idx, raw in enumerate(pf, 1):
+                  line = raw.rstrip("\r\n")
+                  if not line:
+                      continue
+                  d, proj, gate = line.split("\t")
+                  java = proj if proj == gate else f"{proj}\n{gate}"
+                  slug = "root" if d == "." else (re.sub(r"[^A-Za-z0-9_.-]+", "-", d).strip("-") or "module")
+                  include.append({
+                      "dir": d,
+                      "project": proj,
+                      "gate": gate,
+                      "java": java,
+                      "shards": shards_by_dir.get(d, ""),
+                      "artifact": f"{idx}-{slug}"[:80],
+                  })
+          print(json.dumps({"include": include}, separators=(",", ":")))
+          PY
+          )
+          {
+            echo 'java<<GAUNTLET_EOF'
+            printf '%s\n' "${jdks[@]}"
+            echo 'GAUNTLET_EOF'
+            printf 'matrix=%s\n' "$matrix_json"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: gauntlet (${{ matrix.dir }})
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0                      # scope=changed needs the merge base with the base branch
+
+      - name: Fetch the base branch
+        env:
+          GAUNTLET_BASE_REF: ${{ needs.plan.outputs.base_ref }}
+        run: |
+          base="${GAUNTLET_BASE_REF#origin/}"
+          git fetch --no-tags origin "${base:-main}"
+
+      # Every JDK this guarded build needs, in one step: setup-java exports JAVA_HOME_<major>_<ARCH> for each of
+      # them (and puts the last one first on PATH - the run step below sets JAVA_HOME and PATH per build itself).
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      # Shared GitHub Actions runner egress IPs periodically hit HTTP 429 Too Many Requests on repo.maven.apache.org.
+      # Rewrite Maven Central repository URLs to Google's official Maven Central GCS mirror via a user init script,
+      # leaving corporate registry settings, Gradle Plugin Portal, and custom repositories untouched.
+      - name: Configure Maven Central GCS mirror
+        run: |
+          init_dir="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+          mkdir -p "$init_dir"
+          cat > "$init_dir/gauntlet-maven-central-mirror.init.gradle" <<'EOF'
+          def gcsMirror = URI.create('https://maven-central.storage-download.googleapis.com/maven2/')
+          def isCentral = { ArtifactRepository repo ->
+              repo instanceof MavenArtifactRepository &&
+                      repo.url.toString().replaceAll('/+$', '') in [
+                              'https://repo.maven.apache.org/maven2',
+                              'https://repo1.maven.org/maven2'
+                      ]
+          }
+          gradle.beforeSettings { Settings settings ->
+              settings.pluginManagement.repositories.all { ArtifactRepository repo ->
+                  if (isCentral(repo)) { repo.url = gcsMirror }
+              }
+              settings.dependencyResolutionManagement.repositories.all { ArtifactRepository repo ->
+                  if (isCentral(repo)) { repo.url = gcsMirror }
+              }
+          }
+          gradle.settingsEvaluated { Settings settings ->
+              def pm = settings.pluginManagement.repositories
+              if (pm.isEmpty()) {
+                  pm.maven { url = gcsMirror }
+                  pm.gradlePluginPortal()
+              } else if (!pm.any { ArtifactRepository r -> r instanceof MavenArtifactRepository && r.url == gcsMirror }) {
+                  def m = pm.maven { url = gcsMirror }
+                  pm.remove(m)
+                  pm.addFirst(m)
+              }
+          }
+          gradle.allprojects { Project p ->
+              p.buildscript.repositories.all { ArtifactRepository repo ->
+                  if (isCentral(repo)) { repo.url = gcsMirror }
+              }
+              p.repositories.all { ArtifactRepository repo ->
+                  if (isCentral(repo)) { repo.url = gcsMirror }
+              }
+          }
+          EOF
+
+      - name: Run the gauntlet in every guarded build
+        env:
+          GAUNTLET_BASE_REF: ${{ needs.plan.outputs.base_ref }}
+          GAUNTLET_MATRIX_DIR: ${{ matrix.dir }}
+          GAUNTLET_MATRIX_PROJECT_JAVA: ${{ matrix.project }}
+          GAUNTLET_MATRIX_GATE_JAVA: ${{ matrix.gate }}
+          GAUNTLET_MATRIX_SHARDS: ${{ matrix.shards }}
+          GAUNTLET_MATRIX_ARTIFACT: ${{ matrix.artifact }}
+          GAUNTLET_COMMIT_SHA: ${{ github.sha }}
+          GAUNTLET_EVENT_NAME: ${{ github.event_name }}
+          GAUNTLET_INPUT_SCOPE: ${{ inputs.scope }}
+          GAUNTLET_INPUT_PARITY: ${{ inputs.parity }}
+        run: |
+          # The JDK setup-java installed for a version, JAVA_HOME_<major>_<ARCH>: the plan step left one version per
+          # major and each of them begins with its major. Fails when there is none.
+          jdk() {
+            var=$(compgen -v "JAVA_HOME_${1%%[!0-9]*}_" | head -1)
+            [ -n "$var" ] && [ -x "${!var}/bin/java" ] && printf '%s' "${!var}"
+          }
+          plan_file="$RUNNER_TEMP/gauntlet-plan"
+          if [ -n "${GAUNTLET_MATRIX_DIR:-}" ]; then
+            printf '%s\t%s\t%s\t%s\n' "$GAUNTLET_MATRIX_DIR" "$GAUNTLET_MATRIX_PROJECT_JAVA" "$GAUNTLET_MATRIX_GATE_JAVA" "${GAUNTLET_MATRIX_SHARDS:-}" > "$plan_file"
+          fi
+          full_dir="$RUNNER_TEMP/gauntlet-full-verdict"
+          mkdir -p "$full_dir"
+          status=0
+          ran=0
+          # Gradle's exit code alone believes a build that left the gates out of its task graph (a build script that
+          # adds them to gradle.startParameter.excludedTaskNames, a build that no longer applies the kit): the output
+          # must name every gate task of `gauntlet` as run - the Stop hook's judgement, gauntlet/hooks/stop_gate.py.
+          verify="$PWD/gauntlet/hooks/stop_gate.py"
+          # fd 3: Gradle must not read the plan from stdin and swallow the remaining builds
+          while IFS=$'\t' read -r dir project gate shards <&3; do
+            ran=$((ran + 1))
+            verdict_tmp="$RUNNER_TEMP/gauntlet-verdict-$ran"
+            printf 'infra_error' > "$verdict_tmp"
+            echo "::group::gauntlet in $dir (application Java $project, gate Java $gate)"
+            if (
+              # `if ( ... )` switches errexit off inside: every step that must stop the build says so
+              cd -- "$dir" || { echo "::error::guarded build '$dir' (module= in gauntlet.properties) does not exist"; exit 1; }
+              JAVA_HOME=$(jdk "$project") || { echo "::error::no JDK $project for '$dir'"; exit 1; }
+              GAUNTLET_GATE_JAVA_HOME=$(jdk "$gate") || { echo "::error::no JDK $gate for the gates of '$dir'"; exit 1; }
+              export JAVA_HOME GAUNTLET_GATE_JAVA_HOME
+              export PATH="$JAVA_HOME/bin:$PATH"   # a task that runs plain `java` gets the application JVM too
+              default_shards="${GAUNTLET_CI_DEFAULT_SHARDS:-}"
+              if [ -z "$default_shards" ]; then
+                runner_cpus="${GAUNTLET_RUNNER_CPUS:-$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}"
+                case "$runner_cpus" in ''|*[!0-9]*) runner_cpus=1 ;; esac
+                if [ "$runner_cpus" -ge 4 ]; then
+                  default_shards=2
+                fi
+              fi
+              extra_args=()
+              effective_scope=""
+              if [ "${GAUNTLET_EVENT_NAME:-}" = "schedule" ]; then
+                effective_scope="all"
+                extra_args+=("-Pgauntlet.scope=all" "-Pgauntlet.gherkinShards=1")
+              elif [ "${GAUNTLET_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+                effective_scope="${GAUNTLET_INPUT_SCOPE:-all}"
+                case "$effective_scope" in
+                  all) extra_args+=("-Pgauntlet.scope=all" "-Pgauntlet.gherkinShards=1") ;;
+                  changed)
+                    if [ "${GAUNTLET_INPUT_PARITY:-false}" = "true" ]; then
+                      echo "::error::workflow_dispatch parity check requires scope=all (got scope='changed')"
+                      exit 1
+                    fi
+                    extra_args+=("-Pgauntlet.scope=changed")
+                    ;;
+                  *) echo "::error::invalid workflow_dispatch scope '${GAUNTLET_INPUT_SCOPE}' (expected all or changed)"; exit 1 ;;
+                esac
+              fi
+              if [ "$effective_scope" != "all" ] && [ -z "${shards:-}" ] && [ -n "$default_shards" ]; then
+                extra_args+=("-Pgauntlet.gherkinShards=$default_shards")
+              fi
+              ./gradlew --version </dev/null && ./gradlew gauntletInfo -Pgauntlet.baseRef="$GAUNTLET_BASE_REF" "${extra_args[@]}" </dev/null || exit 1
+              output=$(mktemp "${RUNNER_TEMP:-/tmp}/gauntlet-output.XXXXXX")
+              ./gradlew gauntlet --continue --console=plain -Pgauntlet.baseRef="$GAUNTLET_BASE_REF" "${extra_args[@]}" </dev/null | tee "$output"
+              gradle_rc="${PIPESTATUS[0]}"
+              python3 "$verify" --classify-run gauntlet --exit-code "$gradle_rc" --log "$output" > "$verdict_tmp"
+              [ "$gradle_rc" -eq 0 ] || exit 1
+              python3 "$verify" --verify-ran gauntlet --log "$output" ||
+                { printf 'infra_error' > "$verdict_tmp"; echo "::error::gauntlet in '$dir': Gradle did not run every gate task (the line above names them)"; exit 1; }
+            ); then
+              full_verdict="pass"
+            else
+              full_verdict=$(tr -d '\r\n' < "$verdict_tmp" 2>/dev/null || echo infra_error)
+              [ -n "$full_verdict" ] || full_verdict="infra_error"
+              status=1
+            fi
+            GAUNTLET_FULL_OUT="$full_dir/${GAUNTLET_MATRIX_ARTIFACT:-build}-$ran.json" \
+            GAUNTLET_FULL_SHA="${GAUNTLET_COMMIT_SHA:-}" \
+            GAUNTLET_FULL_DIR="$dir" \
+            GAUNTLET_FULL_VERDICT="$full_verdict" \
+            python3 -I - <<'PY'
+          import json, os
+          with open(os.environ["GAUNTLET_FULL_OUT"], "w", encoding="utf-8") as f:
+              json.dump({
+                  "sha": os.environ["GAUNTLET_FULL_SHA"],
+                  "dir": os.environ["GAUNTLET_FULL_DIR"],
+                  "full_unsharded": os.environ["GAUNTLET_FULL_VERDICT"],
+              }, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          PY
+            echo "::endgroup::"
+          done 3< "$plan_file"
+          if [ "$ran" -eq 0 ]; then
+            echo "::error::no guarded build ran"
+            status=1
+          fi
+          exit $status
+
+      - uses: actions/upload-artifact@v4
+        if: always() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.parity == true && (inputs.scope == '' || inputs.scope == 'all')))
+        with:
+          name: gauntlet-full-verdict-${{ matrix.artifact }}
+          path: ${{ runner.temp }}/gauntlet-full-verdict/*.json
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gauntlet-reports-${{ matrix.artifact }}
+          path: |
+            **/build/reports
+            **/build/gauntlet
+            **/build/gherkin-mutation/results
+          if-no-files-found: ignore
+
+  # Required branch-protection status check (`gauntlet`): runs even when `plan` or a `build` matrix leg fails or is
+  # cancelled, succeeding if and only if both `plan` and every planned `build` leg succeeded.
+  gauntlet:
+    name: gauntlet
+    needs: [plan, build]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify all guarded builds passed
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          if [ "$PLAN_RESULT" != "success" ] || [ "$BUILD_RESULT" != "success" ]; then
+            echo "::error::gauntlet failed (plan=$PLAN_RESULT, build=$BUILD_RESULT)"
+            exit 1
+          fi
+          echo "All guarded builds passed."
+
+  # Dedicated release status check (`gauntlet (scope=all)`): published on the commit SHA via the Checks API ONLY on
+  # full unsharded runs (`schedule` or `workflow_dispatch` with `scope=all`). Because the workflow job itself is named
+  # `release verdict`, partial runs (`pull_request`, `workflow_dispatch` with `scope=changed`) skip `release verdict`
+  # without ever creating a `skipped` check run named `gauntlet (scope=all)` on the commit.
+  release-verdict:
+    name: release verdict
+    needs: [plan, build]
+    permissions:
+      contents: read
+      checks: write
+    if: always() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.scope == '' || inputs.scope == 'all')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Publish full scope=all release check run
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SCOPE: ${{ inputs.scope }}
+          COMMIT_SHA: ${{ github.sha }}
+          REPORT_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            if [ "$EVENT_NAME" != "workflow_dispatch" ] || { [ -n "$INPUT_SCOPE" ] && [ "$INPUT_SCOPE" != "all" ]; }; then
+              echo "::error::gauntlet (scope=all) requires schedule or workflow_dispatch with scope=all (got event=$EVENT_NAME, scope=$INPUT_SCOPE)"
+              exit 1
+            fi
+          fi
+          summary_file=$(mktemp "${RUNNER_TEMP:-/tmp}/gauntlet-release-verdict.XXXXXX")
+          if [ "$PLAN_RESULT" = "success" ] && [ "$BUILD_RESULT" = "success" ]; then
+            conclusion="success"
+            title="full unsharded scope=all verification passed"
+            printf 'Full unsharded release verification (`-Pgauntlet.scope=all -Pgauntlet.gherkinShards=1`) passed on `%s`.\n' "$COMMIT_SHA" > "$summary_file"
+          else
+            conclusion="failure"
+            title="full unsharded scope=all verification failed (plan=$PLAN_RESULT, build=$BUILD_RESULT)"
+            printf 'Full unsharded release verification (`-Pgauntlet.scope=all -Pgauntlet.gherkinShards=1`) failed on `%s` (`plan=%s`, `build=%s`).\n' "$COMMIT_SHA" "$PLAN_RESULT" "$BUILD_RESULT" > "$summary_file"
+          fi
+          if [ -z "${REPORT_TOKEN:-}" ] || ! command -v gh > /dev/null; then
+            echo "::warning title=gauntlet (scope=all)::no token or no gh: the check run was not created on $COMMIT_SHA"
+          else
+            GH_TOKEN="$REPORT_TOKEN" gh api --silent -X POST "repos/$GITHUB_REPOSITORY/check-runs" \
+              -f name="gauntlet (scope=all)" -f head_sha="$COMMIT_SHA" -f status=completed -f conclusion="$conclusion" \
+              -f "output[title]=$title" -F "output[summary]=@$summary_file"
+          fi
+          if [ "$conclusion" != "success" ]; then
+            echo "::error::gauntlet (scope=all) failed on $COMMIT_SHA (plan=$PLAN_RESULT, build=$BUILD_RESULT)"
+            exit 1
+          fi
+          echo "Full unsharded release verification (scope=all) passed on $COMMIT_SHA."
+
+  # Isolated accelerator parity runner: executes sharded `scope=all` and `scope=changed` against `HEAD^1` in their own
+  # 360-minute matrix job and fresh detached `git worktree` checkouts, so parity never shares the release job's timeout
+  # and never modifies `build/` or sibling project directories of the authoritative checkout.
+  parity-run:
+    name: gauntlet parity (${{ matrix.dir }})
+    needs: plan
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.parity == true && (inputs.scope == '' || inputs.scope == 'all'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Fetch the base branch
+        env:
+          GAUNTLET_BASE_REF: ${{ needs.plan.outputs.base_ref }}
+        run: |
+          base="${GAUNTLET_BASE_REF#origin/}"
+          git fetch --no-tags origin "${base:-main}"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      - name: Configure Maven Central GCS mirror
+        run: |
+          init_dir="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+          mkdir -p "$init_dir"
+          cat > "$init_dir/gauntlet-maven-central-mirror.init.gradle" <<'EOF'
+          def gcsMirror = URI.create('https://maven-central.storage-download.googleapis.com/maven2/')
+          def isCentral = { ArtifactRepository repo ->
+              repo instanceof MavenArtifactRepository &&
+                      repo.url.toString().replaceAll('/+$', '') in [
+                              'https://repo.maven.apache.org/maven2',
+                              'https://repo1.maven.org/maven2'
+                      ]
+          }
+          gradle.beforeSettings { Settings settings ->
+              settings.pluginManagement.repositories.all { ArtifactRepository repo ->
+                  if (isCentral(repo)) { repo.url = gcsMirror }
+              }
+              settings.dependencyResolutionManagement.repositories.all { ArtifactRepository repo ->
+                  if (isCentral(repo)) { repo.url = gcsMirror }
+              }
+          }
+          gradle.settingsEvaluated { Settings settings ->
+              def pm = settings.pluginManagement.repositories
+              if (pm.isEmpty()) {
+                  pm.maven { url = gcsMirror }
+                  pm.gradlePluginPortal()
+              } else if (!pm.any { ArtifactRepository r -> r instanceof MavenArtifactRepository && r.url == gcsMirror }) {
+                  def m = pm.maven { url = gcsMirror }
+                  pm.remove(m)
+                  pm.addFirst(m)
+              }
+          }
+          gradle.allprojects { Project p ->
+              p.buildscript.repositories.all { ArtifactRepository repo ->
+                  if (isCentral(repo)) { repo.url = gcsMirror }
+              }
+              p.repositories.all { ArtifactRepository repo ->
+                  if (isCentral(repo)) { repo.url = gcsMirror }
+              }
+          }
+          EOF
+
+      - name: Run accelerator parity check
+        env:
+          GAUNTLET_BASE_REF: ${{ needs.plan.outputs.base_ref }}
+          GAUNTLET_MATRIX_DIR: ${{ matrix.dir }}
+          GAUNTLET_MATRIX_PROJECT_JAVA: ${{ matrix.project }}
+          GAUNTLET_MATRIX_GATE_JAVA: ${{ matrix.gate }}
+          GAUNTLET_MATRIX_SHARDS: ${{ matrix.shards }}
+          GAUNTLET_MATRIX_ARTIFACT: ${{ matrix.artifact }}
+          GAUNTLET_COMMIT_SHA: ${{ github.sha }}
+        run: |
+          jdk() {
+            var=$(compgen -v "JAVA_HOME_${1%%[!0-9]*}_" | head -1)
+            [ -n "$var" ] && [ -x "${!var}/bin/java" ] && printf '%s' "${!var}"
+          }
+          plan_file="$RUNNER_TEMP/gauntlet-parity-plan"
+          if [ -n "${GAUNTLET_MATRIX_DIR:-}" ]; then
+            printf '%s\t%s\t%s\t%s\n' "$GAUNTLET_MATRIX_DIR" "$GAUNTLET_MATRIX_PROJECT_JAVA" "$GAUNTLET_MATRIX_GATE_JAVA" "${GAUNTLET_MATRIX_SHARDS:-}" > "$plan_file"
+          elif [ -f "$RUNNER_TEMP/gauntlet-plan" ]; then
+            cp "$RUNNER_TEMP/gauntlet-plan" "$plan_file"
+          else
+            echo "::error::no guarded build planned for parity"
+            exit 1
+          fi
+          parity_dir="$RUNNER_TEMP/gauntlet-parity"
+          mkdir -p "$parity_dir"
+          repo_root="$PWD"
+          verify="$repo_root/gauntlet/hooks/stop_gate.py"
+          parent_sha=$(git rev-parse --verify HEAD^1 2>/dev/null || true)
+          idx=0
+          while IFS=$'\t' read -r dir project gate shards <&3; do
+            idx=$((idx + 1))
+            case "${shards:-}" in
+              ''|*[!0-9]*) parity_shards=2 ;;
+              *) [ "$shards" -ge 2 ] && parity_shards="$shards" || parity_shards=2 ;;
+            esac
+            echo "::group::gauntlet parity in $dir (requested_shards=$parity_shards, parent=${parent_sha:-none})"
+            sharded_res_file="$RUNNER_TEMP/gauntlet-parity-sharded-res-$idx"
+            shard_stats_file="$RUNNER_TEMP/gauntlet-parity-shard-stats-$idx"
+            changed_res_file="$RUNNER_TEMP/gauntlet-parity-changed-res-$idx"
+            printf 'infra_error' > "$sharded_res_file"
+            printf '0\t0\t0' > "$shard_stats_file"
+            wt_sharded="$RUNNER_TEMP/gauntlet-wt-sharded-$idx"
+            rm -rf "$wt_sharded"
+            git worktree prune 2>/dev/null || true
+            git worktree add --quiet --detach "$wt_sharded" HEAD
+            (
+              cd -- "$wt_sharded/$dir" || exit 1
+              JAVA_HOME=$(jdk "$project") || exit 1
+              GAUNTLET_GATE_JAVA_HOME=$(jdk "$gate") || exit 1
+              export JAVA_HOME GAUNTLET_GATE_JAVA_HOME
+              export PATH="$JAVA_HOME/bin:$PATH"
+              ./gradlew --version </dev/null && ./gradlew gauntletInfo -Pgauntlet.baseRef="$GAUNTLET_BASE_REF" -Pgauntlet.scope=all -Pgauntlet.gherkinShards="$parity_shards" -Pgauntlet.pitHistory=false -Pgauntlet.pitMethodImpact=false </dev/null || exit 1
+              sharded_start_ns=$(python3 -I -c 'import time; print(time.time_ns())')
+              out_sharded=$(mktemp "${RUNNER_TEMP:-/tmp}/gauntlet-parity-sharded.XXXXXX")
+              ./gradlew gauntlet --continue --console=plain -Pgauntlet.baseRef="$GAUNTLET_BASE_REF" -Pgauntlet.scope=all -Pgauntlet.gherkinShards="$parity_shards" -Pgauntlet.pitHistory=false -Pgauntlet.pitMethodImpact=false </dev/null | tee "$out_sharded"
+              sharded_rc="${PIPESTATUS[0]}"
+              python3 "$verify" --classify-run gauntlet --exit-code "$sharded_rc" --log "$out_sharded" > "$sharded_res_file"
+              GAUNTLET_WT="$wt_sharded" GAUNTLET_MOD_DIR="$dir" GAUNTLET_START_NS="$sharded_start_ns" python3 -I - <<'PY' > "$shard_stats_file"
+          import os, subprocess
+          wt = os.path.abspath(os.environ["GAUNTLET_WT"])
+          mod_dir = os.path.normpath(os.path.join(wt, os.environ["GAUNTLET_MOD_DIR"]))
+          start_ns = int(os.environ["GAUNTLET_START_NS"])
+          tracked_raw = subprocess.run(["git", "-C", wt, "ls-files", "-z"], stdout=subprocess.PIPE, check=False).stdout
+          tracked = {os.path.normpath(os.path.join(wt, p.decode("utf-8", "replace"))) for p in tracked_raw.split(b"\0") if p}
+          found = []
+          for root, dirs, files in os.walk(mod_dir):
+              if ".git" in dirs:
+                  dirs.remove(".git")
+              if "manifest.tsv" in files and os.path.basename(root) == "mutants" and os.path.basename(os.path.dirname(root)) == "gherkin-mutation":
+                  mpath = os.path.normpath(os.path.join(root, "manifest.tsv"))
+                  if mpath in tracked and os.stat(mpath).st_mtime_ns < start_ns:
+                      continue
+                  features = set()
+                  with open(mpath, encoding="utf-8", errors="replace") as mf:
+                      for line_no, raw in enumerate(mf):
+                          if line_no == 0:
+                              continue
+                          cols = raw.rstrip("\r\n").split("\t")
+                          if len(cols) >= 5 and cols[0].startswith("m") and cols[4] != "(control)":
+                              features.add(cols[1])
+                  feat_count = len(features)
+                  if feat_count == 0:
+                      found.append((0, 0))
+                      continue
+                  shards_txt = os.path.join(root, "shards.txt")
+                  results_dir = os.path.join(os.path.dirname(root), "results")
+                  sub_shards = 1
+                  if os.path.isfile(shards_txt):
+                      with open(shards_txt, encoding="utf-8", errors="replace") as sf:
+                          declared = [s.strip() for s in sf if s.strip()]
+                      with_xml = [s for s in declared if os.path.isfile(os.path.join(results_dir, f"TEST-gherkin-shard-{s}.xml"))]
+                      if len(declared) >= 2 and len(with_xml) == len(declared):
+                          sub_shards = len(declared)
+                  found.append((feat_count, sub_shards))
+          actual_shards = max((sh for _, sh in found), default=0)
+          mutated_features = max((fc for fc, _ in found), default=0)
+          fell_back = 1 if any(fc >= 2 and sh < 2 for fc, sh in found) else 0
+          print(f"{actual_shards}\t{mutated_features}\t{fell_back}")
+          PY
+            ) || true
+            git worktree remove --force "$wt_sharded" 2>/dev/null || rm -rf "$wt_sharded"
+            sharded_verdict=$(tr -d '\r\n' < "$sharded_res_file" 2>/dev/null || echo infra_error)
+            [ -n "$sharded_verdict" ] || sharded_verdict="infra_error"
+            IFS=$'\t' read -r actual_shards mutated_features multi_fell_back < "$shard_stats_file"
+
+            if [ -n "$parent_sha" ]; then
+              printf 'infra_error' > "$changed_res_file"
+              wt_changed="$RUNNER_TEMP/gauntlet-wt-changed-$idx"
+              rm -rf "$wt_changed"
+              git worktree prune 2>/dev/null || true
+              git worktree add --quiet --detach "$wt_changed" HEAD
+              (
+                cd -- "$wt_changed/$dir" || exit 1
+                JAVA_HOME=$(jdk "$project") || exit 1
+                GAUNTLET_GATE_JAVA_HOME=$(jdk "$gate") || exit 1
+                export JAVA_HOME GAUNTLET_GATE_JAVA_HOME
+                export PATH="$JAVA_HOME/bin:$PATH"
+                ./gradlew --version </dev/null && ./gradlew gauntletInfo -Pgauntlet.baseRef="$parent_sha" -Pgauntlet.scope=changed -Pgauntlet.gherkinShards="$parity_shards" -Pgauntlet.pitHistory=false -Pgauntlet.pitMethodImpact=false </dev/null || exit 1
+                out_changed=$(mktemp "${RUNNER_TEMP:-/tmp}/gauntlet-parity-changed.XXXXXX")
+                ./gradlew gauntlet --continue --console=plain -Pgauntlet.baseRef="$parent_sha" -Pgauntlet.scope=changed -Pgauntlet.gherkinShards="$parity_shards" -Pgauntlet.pitHistory=false -Pgauntlet.pitMethodImpact=false </dev/null | tee "$out_changed"
+                changed_rc="${PIPESTATUS[0]}"
+                python3 "$verify" --classify-run gauntlet --exit-code "$changed_rc" --log "$out_changed" > "$changed_res_file"
+              ) || true
+              git worktree remove --force "$wt_changed" 2>/dev/null || rm -rf "$wt_changed"
+              changed_verdict=$(tr -d '\r\n' < "$changed_res_file" 2>/dev/null || echo infra_error)
+              [ -n "$changed_verdict" ] || changed_verdict="infra_error"
+            else
+              changed_verdict="not_run"
+            fi
+            git worktree prune 2>/dev/null || true
+
+            GAUNTLET_PARITY_OUT="$parity_dir/${GAUNTLET_MATRIX_ARTIFACT:-build}-$idx.json" \
+            GAUNTLET_PARITY_SHA="${GAUNTLET_COMMIT_SHA:-}" \
+            GAUNTLET_PARITY_DIR="$dir" \
+            GAUNTLET_PARITY_REQ_SHARDS="$parity_shards" \
+            GAUNTLET_PARITY_ACT_SHARDS="${actual_shards:-0}" \
+            GAUNTLET_PARITY_MUT_FEATURES="${mutated_features:-0}" \
+            GAUNTLET_PARITY_FELL_BACK="${multi_fell_back:-0}" \
+            GAUNTLET_PARITY_SHARDED="$sharded_verdict" \
+            GAUNTLET_PARITY_PARENT="$parent_sha" \
+            GAUNTLET_PARITY_CHANGED="$changed_verdict" \
+            python3 -I - <<'PY'
+          import json, os
+          record = {
+              "sha": os.environ["GAUNTLET_PARITY_SHA"],
+              "dir": os.environ["GAUNTLET_PARITY_DIR"],
+              "requested_shards": int(os.environ["GAUNTLET_PARITY_REQ_SHARDS"]),
+              "actual_shards": int(os.environ["GAUNTLET_PARITY_ACT_SHARDS"]),
+              "mutated_features": int(os.environ["GAUNTLET_PARITY_MUT_FEATURES"]),
+              "multi_feature_fell_back": os.environ["GAUNTLET_PARITY_FELL_BACK"] == "1",
+              "sharded_all": os.environ["GAUNTLET_PARITY_SHARDED"],
+              "parent_sha": os.environ["GAUNTLET_PARITY_PARENT"] or None,
+              "changed_vs_parent": os.environ["GAUNTLET_PARITY_CHANGED"],
+          }
+          with open(os.environ["GAUNTLET_PARITY_OUT"], "w", encoding="utf-8") as f:
+              json.dump(record, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          PY
+            echo "::endgroup::"
+          done 3< "$plan_file"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gauntlet-parity-${{ matrix.artifact }}
+          path: ${{ runner.temp }}/gauntlet-parity/*.json
+          if-no-files-found: ignore
+
+  # Nightly / on-demand paired comparison (`gauntlet parity`): joins the authoritative Layer-1 verdicts (`scope=all`,
+  # `gherkinShards=1`) with the isolated `parity-run` verdicts on the exact same commit SHA, rejects infrastructure
+  # errors and unexercised `changed` comparisons, records actual executed shard counts and exercised comparisons, and
+  # retains `parity-summary.json` (30 days) with `counts_for_14_nights` for the 14-night convergence criterion.
+  parity:
+    name: gauntlet parity
+    needs: [plan, build, parity-run]
+    if: always() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.parity == true && (inputs.scope == '' || inputs.scope == 'all')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: gauntlet-full-verdict-*
+          path: full-inputs
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: gauntlet-parity-*
+          path: parity-inputs
+          merge-multiple: true
+
+      - name: Verify accelerator parity across all guarded builds
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          MATRIX_JSON: ${{ needs.plan.outputs.matrix }}
+          COMMIT_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 -I - <<'PY'
+          import glob, json, os, sys
+          plan_res = os.environ.get("PLAN_RESULT", "")
+          sha = os.environ.get("COMMIT_SHA", "")
+          event = os.environ.get("EVENT_NAME", "")
+          matrix_raw = os.environ.get("MATRIX_JSON", "")
+          if plan_res != "success" or not matrix_raw:
+              print(f"::error::gauntlet parity cannot verify: plan={plan_res}", flush=True)
+              sys.exit(1)
+          expected_dirs = [item["dir"] for item in json.loads(matrix_raw).get("include", [])]
+          full_by_dir = {}
+          for path in sorted(glob.glob("full-inputs/*.json")):
+              with open(path, encoding="utf-8") as f:
+                  rec = json.load(f)
+              if rec.get("sha") == sha and "dir" in rec:
+                  full_by_dir[rec["dir"]] = rec
+          parity_by_dir = {}
+          for path in sorted(glob.glob("parity-inputs/*.json")):
+              with open(path, encoding="utf-8") as f:
+                  rec = json.load(f)
+              if rec.get("sha") == sha and "dir" in rec:
+                  parity_by_dir[rec["dir"]] = rec
+          missing = [d for d in expected_dirs if d not in full_by_dir or d not in parity_by_dir]
+          modules = []
+          for d in expected_dirs:
+              if d in missing:
+                  continue
+              full_v = full_by_dir[d].get("full_unsharded", "infra_error")
+              p = parity_by_dir[d]
+              sharded_v = p.get("sharded_all", "infra_error")
+              changed_v = p.get("changed_vs_parent", "not_run")
+              req_shards = int(p.get("requested_shards", 2))
+              act_shards = int(p.get("actual_shards", 0))
+              mut_features = int(p.get("mutated_features", 0))
+              fell_back = bool(p.get("multi_feature_fell_back", False))
+              parent_sha = p.get("parent_sha")
+              valid_full = full_v in ("pass", "fail")
+              sharded_exercised = (sharded_v in ("pass", "fail")) and (act_shards >= 2) and (not fell_back)
+              sharded_matched = valid_full and (sharded_v in ("pass", "fail")) and (sharded_v == full_v)
+              changed_exercised = bool(parent_sha) and (changed_v in ("pass", "fail"))
+              changed_matched = valid_full and changed_exercised and (changed_v == full_v)
+              mod_parity_ok = bool(sharded_matched and changed_matched)
+              modules.append({
+                  "sha": sha,
+                  "dir": d,
+                  "full_unsharded": full_v,
+                  "requested_shards": req_shards,
+                  "actual_shards": act_shards,
+                  "mutated_features": mut_features,
+                  "sharded_all": sharded_v,
+                  "parent_sha": parent_sha,
+                  "changed_vs_parent": changed_v,
+                  "comparisons": {
+                      "sharded_all": {
+                          "exercised": sharded_exercised,
+                          "matched": sharded_matched,
+                      },
+                      "changed_vs_parent": {
+                          "exercised": changed_exercised,
+                          "matched": changed_matched,
+                      },
+                  },
+                  "parity_ok": mod_parity_ok,
+              })
+          all_full_green = bool(expected_dirs) and not missing and all(m["full_unsharded"] == "pass" for m in modules)
+          parity_ok = bool(expected_dirs) and not missing and all(m["parity_ok"] is True for m in modules)
+          sharded_comp_exercised = (
+              bool(modules)
+              and any(m["comparisons"]["sharded_all"]["exercised"] for m in modules)
+              and all(m["comparisons"]["sharded_all"]["exercised"] for m in modules if m["mutated_features"] >= 2)
+          )
+          changed_comp_exercised = bool(modules) and all(m["comparisons"]["changed_vs_parent"]["exercised"] for m in modules)
+          counts_for_14_nights = bool(
+              parity_ok and all_full_green and sharded_comp_exercised and changed_comp_exercised
+          )
+          summary = {
+              "sha": sha,
+              "event": event,
+              "expected_builds": expected_dirs,
+              "missing_builds": missing,
+              "all_full_green": all_full_green,
+              "parity_ok": parity_ok,
+              "comparisons_exercised": {
+                  "sharded_all": sharded_comp_exercised,
+                  "changed_vs_parent": changed_comp_exercised,
+              },
+              "counts_for_14_nights": counts_for_14_nights,
+              "modules": modules,
+          }
+          os.makedirs("parity-report", exist_ok=True)
+          with open("parity-report/parity-summary.json", "w", encoding="utf-8") as f:
+              json.dump(summary, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          if missing:
+              print(f"::error::gauntlet parity missing verdict records for: {', '.join(missing)}", flush=True)
+              sys.exit(1)
+          failures = [
+              f"{m['dir']} (full={m['full_unsharded']}, sharded={m['sharded_all']}, changed={m['changed_vs_parent']})"
+              for m in modules if m.get("parity_ok") is not True
+          ]
+          if failures:
+              print(f"::error::gauntlet parity failed on {sha}: {'; '.join(failures)}", flush=True)
+              sys.exit(1)
+          print(
+              f"Accelerator parity verified across {len(modules)} build(s) on {sha} "
+              f"(counts_for_14_nights={str(counts_for_14_nights).lower()})."
+          )
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gauntlet-parity-summary
+          path: parity-report/parity-summary.json
+          retention-days: 30
+          if-no-files-found: ignore

@@ -1,0 +1,476 @@
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.jar.JarEntry
+import java.util.jar.JarOutputStream
+import java.util.zip.ZipFile
+
+def g = project.ext.__gauntlet
+def gauntletFile = g.gauntletFile
+def buildDirFile = g.buildDirFile
+def compiledGauntletTools = g.compiledGauntletTools
+def gateJavaBin = g.gateJavaBin
+def sourceUtf8 = g.sourceUtf8
+def git = g.git
+def mergeBase = g.mergeBase
+def relativeTo = g.relativeTo
+def mainSourceRoots = g.mainSourceRoots
+def compileEncoding = g.compileEncoding
+def sourceEncoding = g.sourceEncoding
+def changedClassGlobs = g.changedClassGlobs
+def pathList = g.pathList
+def basePackage = g.basePackage
+
+def pitImpactDir = buildDirFile('gauntlet/pit-impact')
+def baseSrcDir = new File(pitImpactDir, 'base-src')
+def baseClassesDir = new File(pitImpactDir, 'base-classes')
+def baseStampFile = new File(pitImpactDir, 'base.sha256')
+def unchangedMethodsFile = new File(pitImpactDir, 'unchanged-methods.tsv')
+def impactPluginJar = new File(pitImpactDir, 'gauntlet-pit-impact-plugin.jar')
+def impactPluginStampFile = new File(pitImpactDir, 'plugin.sha256')
+boolean impactComputedInThisBuild = false
+
+def digestClassTree = { File root ->
+    if (root == null || !root.isDirectory()) {
+        return ''
+    }
+    def rootPath = root.toPath().toAbsolutePath().normalize()
+    def entries = []
+    Files.walk(rootPath).withCloseable { s ->
+        s.filter { Files.isRegularFile(it) && it.toString().endsWith('.class') }.forEach { entries << it }
+    }
+    if (entries.isEmpty()) {
+        return ''
+    }
+    entries.sort { a, b -> rootPath.relativize(a).toString() <=> rootPath.relativize(b).toString() }
+    def cmd = MessageDigest.getInstance('SHA-256')
+    entries.each { p ->
+        cmd.update("C:${rootPath.relativize(p).toString().replace('\\', '/')}:".getBytes('UTF-8'))
+        cmd.update(Files.readAllBytes(p))
+        cmd.update("\n".getBytes('UTF-8'))
+    }
+    return cmd.digest().encodeHex().toString()
+}
+
+def hashFilesInto = { MessageDigest md, String tag, Collection<File> files ->
+    files.findAll { it != null && it.exists() }.sort { it.canonicalPath }.each { File f ->
+        if (f.isFile()) {
+            md.update("${tag}:F:${f.canonicalPath}:${f.length()}:${f.lastModified()}\n".getBytes('UTF-8'))
+        } else if (f.isDirectory()) {
+            md.update("${tag}:D:${f.canonicalPath}\n".getBytes('UTF-8'))
+        }
+    }
+}
+
+def compileBaseMainJava = { ->
+    def mb = mergeBase()
+    if (!mb) {
+        return false
+    }
+    def existingBaseRoots = mainSourceRoots()
+            .collect { relativeTo(projectDir, it).replace(File.separator, '/') }
+            .findAll { !it.startsWith('..') && git(['ls-tree', '-d', mb, '--', it]) }
+    if (!existingBaseRoots) {
+        return false
+    }
+    def compileTask = tasks.findByName('compileJava')
+    if (!(compileTask instanceof JavaCompile)) {
+        return false
+    }
+    def isWin = System.getProperty('os.name', '').toLowerCase(Locale.ROOT).contains('win')
+    def javacFile = compileTask.javaCompiler.orNull?.executablePath?.asFile
+            ?: new File(System.getProperty('java.home'), isWin ? 'bin/javac.exe' : 'bin/javac')
+    if (!javacFile.isFile()) {
+        return false
+    }
+    def enc = compileEncoding('compileJava') ?: sourceEncoding()
+    def procPath = compileTask.options.annotationProcessorPath
+    def safeExtra = (compileTask.options.compilerArgs ?: []).collect { it.toString() }
+            .findAll { it in ['--enable-preview', '-parameters'] }
+    def md = MessageDigest.getInstance('SHA-256')
+    md.update("MB:${mb}\nROOTS:${existingBaseRoots.join(',')}\nENC:${enc}\n".getBytes('UTF-8'))
+    md.update("JAVAC:${javacFile.canonicalPath}:${javacFile.length()}:${javacFile.lastModified()}\n".getBytes('UTF-8'))
+    md.update("REL:${compileTask.options.release.getOrNull() ?: ''}|${java.sourceCompatibility ?: ''}|${java.targetCompatibility ?: ''}\n".getBytes('UTF-8'))
+    md.update("EXTRA:${safeExtra.join(',')}\n".getBytes('UTF-8'))
+    hashFilesInto(md, 'CP', compileTask.classpath.files)
+    if (procPath != null) {
+        hashFilesInto(md, 'AP', procPath.files)
+    }
+    def inputStamp = md.digest().encodeHex().toString()
+    if (baseStampFile.isFile() && baseClassesDir.isDirectory()) {
+        def cachedClasses = digestClassTree(baseClassesDir)
+        if (cachedClasses && baseStampFile.getText('UTF-8').trim() == "${inputStamp}:${cachedClasses}") {
+            return true
+        }
+    }
+    baseStampFile.delete()
+    baseSrcDir.deleteDir()
+    baseClassesDir.deleteDir()
+    baseClassesDir.mkdirs()
+    def extractLombokImports = { String content ->
+        def imports = []
+        content.readLines().each { String ln ->
+            def cleaned = ln.replaceFirst(/#.*/, '').trim()
+            def m = (cleaned =~ /(?i)^import\s+(.+?)\s*$/)
+            if (m.matches()) {
+                imports << m.group(1).trim()
+            }
+        }
+        return imports
+    }
+    def gitTop = git(['rev-parse', '--show-toplevel'])?.find()
+    def gitTopFile = gitTop ? new File(gitTop) : projectDir
+    def topPath = gitTopFile.toPath().toAbsolutePath().normalize()
+    def projPath = projectDir.toPath().toAbsolutePath().normalize()
+    def relProj = (projPath.startsWith(topPath) && projPath != topPath)
+            ? topPath.relativize(projPath).toString().replace('\\', '/') : ''
+    def readBaseBlob = { String repoRel ->
+        def cat = providers.exec {
+            commandLine(['git', 'cat-file', '-p', "${mb}:${repoRel}"])
+            workingDir = gitTopFile
+            ignoreExitValue = true
+        }
+        def text = cat.standardOutput.asText.get()
+        return cat.result.get().exitValue == 0 ? text : null
+    }
+    def archivePaths = new ArrayList<String>(existingBaseRoots)
+    def underExistingRoot = { String p ->
+        existingBaseRoots.any { String r ->
+            def rn = r.endsWith('/') ? r : r + '/'
+            p == r || p.startsWith(rn)
+        }
+    }
+    def moduleLombokFiles = (git(['ls-tree', '-r', '--name-only', mb]) ?: []).findAll { String p ->
+        p == 'lombok.config' || p.endsWith('/lombok.config')
+    }
+    def allowedLombokImports = new LinkedHashSet<String>()
+    def visitedLombok = new HashSet<String>()
+    def lombokQueue = new ArrayDeque<String>(moduleLombokFiles)
+    def anchor = java.nio.file.Paths.get('/__gauntlet_proj__')
+    while (!lombokQueue.isEmpty()) {
+        def cfgRel = lombokQueue.removeFirst()
+        if (!visitedLombok.add(cfgRel)) {
+            continue
+        }
+        if (!underExistingRoot(cfgRel) && !archivePaths.contains(cfgRel)) {
+            archivePaths << cfgRel
+        }
+        def repoRel = relProj ? "${relProj}/${cfgRel}" : cfgRel
+        def content = readBaseBlob(repoRel)
+        if (content == null) {
+            return false
+        }
+        def baseDir = cfgRel.contains('/') ? cfgRel.substring(0, cfgRel.lastIndexOf('/')) : ''
+        def dirP = baseDir ? anchor.resolve(baseDir) : anchor
+        for (String rawImp : extractLombokImports(content)) {
+            if (!rawImp || rawImp.contains('$') || rawImp.contains('<') || rawImp.contains('>')
+                    || rawImp.startsWith('~') || rawImp.startsWith('/') || rawImp.startsWith('\\')
+                    || rawImp ==~ /^[A-Za-z]:.*/) {
+                return false
+            }
+            def resolvedP = dirP.resolve(rawImp.replace('\\', '/')).normalize()
+            if (!resolvedP.startsWith(anchor) || resolvedP == anchor) {
+                return false
+            }
+            def impRel = anchor.relativize(resolvedP).toString().replace('\\', '/')
+            if (!git(['ls-tree', mb, '--', impRel])) {
+                return false
+            }
+            allowedLombokImports.add(impRel)
+            lombokQueue.add(impRel)
+        }
+    }
+    def parentCfgText = new StringBuilder('config.stopBubbling = true\n')
+    if (relProj) {
+        def segs = relProj.split('/')
+        def prefixes = ['']
+        def acc = ''
+        for (int i = 0; i < segs.length - 1; i++) {
+            acc = acc ? "${acc}/${segs[i]}" : segs[i]
+            prefixes << "${acc}/"
+        }
+        def collected = []
+        for (String pfx : prefixes.reverse()) {
+            def content = readBaseBlob("${pfx}lombok.config")
+            if (content != null && content) {
+                if (!extractLombokImports(content).isEmpty()) {
+                    return false
+                }
+                collected << content
+                boolean stops = content.readLines().any { String ln ->
+                    ln.replaceFirst(/#.*/, '').trim() ==~ /(?i)config\.stopBubbling\s*=\s*true/
+                }
+                if (stops) {
+                    break
+                }
+            }
+        }
+        collected.reverse().each { String content ->
+            parentCfgText.append(content).append('\n')
+        }
+    }
+    def archiveZip = new File(pitImpactDir, 'base-main.zip')
+    archiveZip.delete()
+    archiveZip.parentFile.mkdirs()
+    def archived = providers.exec {
+        commandLine(['git', 'archive', '--format=zip', '-o', archiveZip.absolutePath, mb, '--'] + archivePaths)
+        workingDir = projectDir
+        ignoreExitValue = true
+    }
+    archived.standardOutput.asText.get()
+    if (archived.result.get().exitValue != 0 || !archiveZip.isFile()) {
+        return false
+    }
+    def javaFiles = []
+    def baseSrcNorm = baseSrcDir.toPath().toAbsolutePath().normalize()
+    new ZipFile(archiveZip).withCloseable { zf ->
+        zf.entries().each { entry ->
+            def isLombokCfg = entry.name == 'lombok.config' || entry.name.endsWith('/lombok.config') ||
+                    allowedLombokImports.contains(entry.name)
+            if (!entry.isDirectory() && (entry.name.endsWith('.java') || isLombokCfg)) {
+                def dest = baseSrcNorm.resolve(entry.name).normalize()
+                if (!dest.startsWith(baseSrcNorm)) {
+                    throw new GradleException("gauntlet: unsafe zip entry ${entry.name}")
+                }
+                def f = dest.toFile()
+                f.parentFile.mkdirs()
+                zf.getInputStream(entry).withCloseable { ins -> f.bytes = ins.bytes }
+                if (entry.name.endsWith('.java')) {
+                    javaFiles << f
+                }
+            }
+        }
+    }
+    archiveZip.delete()
+    if (!javaFiles) {
+        return false
+    }
+    new File(pitImpactDir, 'lombok.config').setText(parentCfgText.toString(), 'UTF-8')
+    def javacArgs = ['-d', baseClassesDir.absolutePath, '-encoding', enc,
+                     '-classpath', compileTask.classpath.asPath, '-nowarn']
+    if (procPath != null && !procPath.empty) {
+        javacArgs.addAll(['-processorpath', procPath.asPath])
+    } else {
+        javacArgs << '-proc:none'
+    }
+    if (compileTask.options.release.present) {
+        javacArgs.addAll(['--release', compileTask.options.release.get().toString()])
+    } else if (java.sourceCompatibility && java.targetCompatibility) {
+        javacArgs.addAll(['-source', java.sourceCompatibility.toString(), '-target', java.targetCompatibility.toString()])
+    }
+    javacArgs.addAll(safeExtra)
+    javaFiles.sort { it.absolutePath }.each { javacArgs << it.absolutePath }
+    def argFile = new File(pitImpactDir, 'base-main-javac.args')
+    argFile.setText(javacArgs.collect { '"' + it.replace('\\', '\\\\').replace('"', '\\"') + '"' }.join('\n') + '\n', 'UTF-8')
+    def compiled = providers.exec {
+        commandLine([javacFile.absolutePath, '@' + argFile.absolutePath])
+        workingDir = projectDir
+        ignoreExitValue = true
+    }
+    compiled.standardOutput.asText.get()
+    compiled.standardError.asText.get()
+    if (compiled.result.get().exitValue != 0) {
+        baseClassesDir.deleteDir()
+        return false
+    }
+    def classesDigest = digestClassTree(baseClassesDir)
+    if (!classesDigest) {
+        baseClassesDir.deleteDir()
+        return false
+    }
+    baseStampFile.setText("${inputStamp}:${classesDigest}\n", 'UTF-8')
+    return true
+}
+def ensureImpactPluginJar = { ->
+    def srcFile = gauntletFile('tools/pit/GauntletPitImpactInterceptorFactory.java')
+    def pitCfg = configurations.findByName('pitest')
+    if (!srcFile.isFile() || pitCfg == null) {
+        return false
+    }
+    def pitCpFiles = pitCfg.files
+    if (pitCpFiles.isEmpty()) {
+        return false
+    }
+    def gateBin = gateJavaBin()
+    def binDir = new File(gateBin).parentFile
+    def isWin = System.getProperty('os.name', '').toLowerCase(Locale.ROOT).contains('win')
+    def javacFile = binDir != null ? new File(binDir, isWin ? 'javac.exe' : 'javac') : null
+    if (javacFile == null || !javacFile.isFile()) {
+        return false
+    }
+    def md = MessageDigest.getInstance('SHA-256')
+    md.update("REL:17\nJAVAC:${javacFile.canonicalPath}:${javacFile.length()}:${javacFile.lastModified()}\n".getBytes('UTF-8'))
+    md.update("SRC:".getBytes('UTF-8'))
+    md.update(srcFile.bytes)
+    md.update("\n".getBytes('UTF-8'))
+    hashFilesInto(md, 'PIT', pitCpFiles)
+    def stamp = md.digest().encodeHex().toString().take(32)
+    if (impactPluginJar.isFile() && impactPluginStampFile.isFile() && impactPluginStampFile.getText('UTF-8').trim() == stamp) {
+        return true
+    }
+    pitImpactDir.mkdirs()
+    def cachedJar = gradle.gradleUserHomeDir != null
+            ? new File(gradle.gradleUserHomeDir, "caches/gauntlet-pit-impact/${stamp}.jar") : null
+    if (cachedJar != null && cachedJar.isFile()) {
+        impactPluginJar.bytes = cachedJar.bytes
+        impactPluginStampFile.setText(stamp + '\n', 'UTF-8')
+        return true
+    }
+    def tmpClasses = Files.createTempDirectory(pitImpactDir.toPath(), 'plugin-cls-').toFile()
+    def tmpJar = new File(pitImpactDir, "plugin-${stamp}.jar.tmp")
+    try {
+        def cpStr = pitCpFiles.collect { it.absolutePath }.join(File.pathSeparator)
+        def proc = new ProcessBuilder([javacFile.absolutePath, '--release', '17', '-encoding', 'UTF-8', '-nowarn',
+                                       '-cp', cpStr, '-d', tmpClasses.absolutePath, srcFile.absolutePath])
+                .directory(projectDir).redirectErrorStream(true).start()
+        proc.outputStream.close()
+        proc.inputStream.getText('UTF-8')
+        if (proc.waitFor() != 0) {
+            impactPluginJar.delete()
+            return false
+        }
+        def clsRoot = tmpClasses.toPath().toAbsolutePath().normalize()
+        def clsFiles = []
+        Files.walk(clsRoot).withCloseable { s -> s.filter { Files.isRegularFile(it) }.forEach { clsFiles << it } }
+        clsFiles.sort { a, b -> clsRoot.relativize(a).toString() <=> clsRoot.relativize(b).toString() }
+        new JarOutputStream(new FileOutputStream(tmpJar)).withCloseable { jos ->
+            clsFiles.each { p ->
+                def rel = clsRoot.relativize(p).toString().replace('\\', '/')
+                jos.putNextEntry(new JarEntry(rel))
+                jos.write(Files.readAllBytes(p))
+                jos.closeEntry()
+            }
+            jos.putNextEntry(new JarEntry('META-INF/services/org.pitest.mutationtest.build.MutationInterceptorFactory'))
+            jos.write('gauntlet.tools.pit.GauntletPitImpactInterceptorFactory\n'.getBytes('UTF-8'))
+            jos.closeEntry()
+        }
+        impactPluginJar.bytes = tmpJar.bytes
+        impactPluginStampFile.setText(stamp + '\n', 'UTF-8')
+        if (cachedJar != null) {
+            try {
+                cachedJar.parentFile.mkdirs()
+                def tmpCache = Files.createTempFile(cachedJar.parentFile.toPath(), "${stamp}-", '.jar.tmp')
+                try {
+                    Files.write(tmpCache, impactPluginJar.bytes)
+                    try {
+                        Files.move(tmpCache, cachedJar.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                    } catch (java.nio.file.AtomicMoveNotSupportedException | java.nio.file.FileAlreadyExistsException race) {
+                        if (!cachedJar.isFile()) {
+                            Files.move(tmpCache, cachedJar.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                        }
+                    }
+                } finally {
+                    Files.deleteIfExists(tmpCache)
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return true
+    } catch (Exception ignored) {
+        impactPluginJar.delete()
+        return false
+    } finally {
+        tmpJar.delete()
+        tmpClasses.deleteDir()
+    }
+}
+def hasActiveImpactTsv = { boolean enabled ->
+    enabled && impactComputedInThisBuild && unchangedMethodsFile.isFile() && unchangedMethodsFile.length() > 0 && impactPluginJar.isFile()
+}
+
+def computeUnchangedTsvDigest = { boolean enabled ->
+    if (!hasActiveImpactTsv(enabled)) {
+        return 'none'
+    }
+    def md = MessageDigest.getInstance('SHA-256')
+    md.update(unchangedMethodsFile.bytes)
+    return md.digest().encodeHex().toString()
+}
+
+def featureArgs = { boolean enabled ->
+    if (!hasActiveImpactTsv(enabled)) {
+        return []
+    }
+    def abs = unchangedMethodsFile.absolutePath
+    if (!(abs =~ /[,()\[\]\r\n]/)) {
+        return ["+GAUNTLET_IMPACT(file[${abs}])".toString()]
+    }
+    def b64 = Base64.getUrlEncoder().withoutPadding().encodeToString(abs.getBytes('UTF-8'))
+    return ["+GAUNTLET_IMPACT(fileB64[${b64}])".toString()]
+}
+
+def registerTask = { Closure<Boolean> isActive ->
+    tasks.register('gauntletPitImpact') { Task t ->
+        group = 'gauntlet'
+        description = 'Computes unchanged methods via bytecode impact analysis for PIT method-level filtering.'
+        dependsOn 'gauntletScope', 'compileJava'
+        t.notCompatibleWithConfigurationCache('reads git merge-base and compiled classes at execution time')
+        doLast {
+            impactComputedInThisBuild = false
+            unchangedMethodsFile.delete()
+            if (!isActive()) {
+                return
+            }
+            try {
+                if (!compileBaseMainJava()) {
+                    logger.info('gauntlet: PIT method impact - base compile failed or unavailable, mutating all methods')
+                    return
+                }
+                if (!ensureImpactPluginJar()) {
+                    logger.info('gauntlet: PIT method impact - plugin compile failed, mutating all methods')
+                    return
+                }
+                def gateBin = gateJavaBin()
+                def classesDir = compiledGauntletTools(gateBin)
+                def cmd = classesDir != null
+                        ? [gateBin, sourceUtf8, '-cp', classesDir.absolutePath, 'gauntlet.tools.pit.PitImpact']
+                        : [gateBin, sourceUtf8, gauntletFile('tools/pit/PitImpact.java').absolutePath]
+                cmd.addAll(['--base-classes', baseClassesDir.absolutePath,
+                            '--base-package', basePackage,
+                            '--out', unchangedMethodsFile.absolutePath,
+                            '--target-globs', pathList('pit-impact-targets', changedClassGlobs() ?: [])])
+                sourceSets.main.output.classesDirs.files.each { File d ->
+                    cmd.addAll(['--head-classes', d.absolutePath])
+                }
+                def proc = new ProcessBuilder(cmd).directory(projectDir).redirectErrorStream(true).start()
+                proc.outputStream.close()
+                def out = proc.inputStream.getText('UTF-8')
+                if (proc.waitFor() != 0) {
+                    unchangedMethodsFile.delete()
+                    logger.info("gauntlet: PIT method impact - analysis failed, mutating all methods: ${out.trim()}")
+                    return
+                }
+                impactComputedInThisBuild = true
+                if (unchangedMethodsFile.isFile() && unchangedMethodsFile.length() > 0) {
+                    def count = unchangedMethodsFile.readLines('UTF-8').count { it.trim() }
+                    logger.lifecycle("gauntlet: PIT method impact - skipping ${count} unchanged method(s)")
+                }
+            } catch (Exception e) {
+                impactComputedInThisBuild = false
+                unchangedMethodsFile.delete()
+                logger.info("gauntlet: PIT method impact - falling back to full mutation: ${e.message}")
+            }
+        }
+    }
+}
+
+def wirePitTask = { Task pitTask, Closure<Boolean> isEnabled ->
+    pitTask.dependsOn('gauntletPitImpact')
+    pitTask.launchClasspath.from(providers.provider { isEnabled() && impactPluginJar.isFile() ? [impactPluginJar] : [] })
+    def pitExt = project.extensions.findByName('pitest')
+    if (pitExt != null && pitExt.hasProperty('features')) {
+        pitExt.features.convention([])
+    }
+    pitTask.features.convention([])
+    pitTask.features.addAll(providers.provider { featureArgs(isEnabled()) })
+    pitTask.inputs.property('gauntletPitMethodImpact', providers.provider { computeUnchangedTsvDigest(isEnabled()) })
+}
+
+g.pitImpact = [
+        unchangedMethodsFile     : unchangedMethodsFile,
+        impactPluginJar          : impactPluginJar,
+        computeUnchangedTsvDigest: computeUnchangedTsvDigest,
+        featureArgs              : featureArgs,
+        registerTask             : registerTask,
+        wirePitTask              : wirePitTask,
+]

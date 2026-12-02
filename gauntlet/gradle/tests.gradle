@@ -1,0 +1,301 @@
+import java.nio.file.Files
+import org.gradle.api.tasks.PathSensitivity
+
+def g = project.ext.__gauntlet
+def configFile = g.configFile
+def setting = g.setting
+def resolveGherkinSlowTop = g.resolveGherkinSlowTop
+def featuresPath = g.featuresPath
+def featuresDir = g.featuresDir
+def glue = g.glue
+def acceptanceInputs = g.acceptanceInputs
+def testInputs = g.testInputs
+def acceptanceEnvKeys = g.acceptanceEnvKeys
+def testEnvKeys = g.testEnvKeys
+def declareInputs = g.declareInputs
+def declareEnvInputs = g.declareEnvInputs
+def tools = g.tools
+def sourceUtf8 = g.sourceUtf8
+def skippedByTheKit = g.skippedByTheKit
+def buildDirFile = g.buildDirFile
+def javaBin = g.javaBin
+def pathList = g.pathList
+def relativeTo = g.relativeTo
+
+// ------------------------------------------------------------------------------ tests
+
+tasks.named('test') {
+    mustRunAfter 'checkstyleGate', 'pmdGate'
+    declareInputs(it, testInputs, 'testInputs')
+    declareEnvInputs(it, testEnvKeys, 'testEnv')
+}
+
+tasks.register('archTest', Test) {
+    group = 'gauntlet'
+    description = 'Enforces gauntlet/config/architecture.properties with ArchUnit.'
+    testClassesDirs = sourceSets.archTest.output.classesDirs
+    classpath = sourceSets.archTest.runtimeClasspath
+    useJUnitPlatform()
+    systemProperty 'gauntlet.architecture', configFile('architecture.properties').absolutePath
+    // the policy is read by the test, not handed to it: without this input a stricter policy left archTest
+    // UP-TO-DATE (or FROM-CACHE after clean) on the result of the old one
+    inputs.file(configFile('architecture.properties')).withPropertyName('architecturePolicy')
+            .withPathSensitivity(PathSensitivity.NONE)
+    testLogging { events 'failed'; exceptionFormat = 'full'; showStandardStreams = true }
+    jacoco { enabled = false }
+    mustRunAfter 'test'
+}
+
+// What test and archTest ran, judged by their results rather than by the build script (TestCensus.java): every test
+// class compiled into a task's testClassesDirs must be in its JUnit XML results - finding T6, which only the
+// integrity allowlist accepts. B2 reads the script for filters and stays the early signal; each review round found
+// a form of filter it does not see (a variable, tasks['test'], matching { }, a closure parameter, a filter of the
+// test platform outside the script), and the census sees the effect of all of them - and of a test framework or
+// engine the task does not have (JUnit 4 tests without the vintage engine never run).
+def censusTasks = ['test', 'archTest']
+tasks.register('testCensus', Exec) {
+    group = 'gauntlet'
+    description = 'Fails when a test class that test or archTest compiled did not run (judged by their JUnit XML results).'
+    dependsOn censusTasks
+    executable javaBin
+    args sourceUtf8, "${tools}/TestCensus.java", '--project-dir', projectDir.absolutePath,
+            '--allowlist', configFile('integrity-allowlist.txt').absolutePath
+    doFirst {
+        // One results directory for both: a Test run deletes the TEST-*.xml it finds there, so archTest's run took
+        // test's results away (tasks.withType(Test) { reports.junitXml.outputLocation = ... } for a CI collector).
+        def xmlDirs = censusTasks.collect { tasks.getByName(it).reports.junitXml.outputLocation.get().asFile }
+        if (xmlDirs.unique(false).size() < xmlDirs.size()) {
+            throw new GradleException("gauntlet: test and archTest write their JUnit XML into one directory " +
+                    "(${xmlDirs[0]}), and each run deletes the results already there, so the census cannot tell what " +
+                    "test ran. Give each Test task a directory of its own: reports.junitXml.outputLocation = " +
+                    "layout.buildDirectory.dir(\"test-results/\${name}\").")
+        }
+        censusTasks.each { name ->
+            def task = tasks.getByName(name)
+            // The results on disk are this build's only when the task is part of it: with -x test, or a build script
+            // that takes the task out of the build (startParameter.excludedTaskNames), they are an earlier run's.
+            if (!gradle.taskGraph.hasTask(task)) {
+                throw new GradleException("gauntlet: ${task.path} is not part of this build (left out with -x, or by the " +
+                        "build itself), so whether the test classes it compiled ran is unknown. Run the gauntlet with it.")
+            }
+            // Without the report Gradle neither writes nor deletes it: the directory keeps an earlier run's results.
+            def xml = task.reports.junitXml
+            if (!xml.required.get()) {
+                throw new GradleException("gauntlet: testCensus judges ${task.path} by its JUnit XML results, and this build " +
+                        "switches them off (reports.junitXml.required = false), so whether its test classes ran is " +
+                        "unknown. Remove that setting.")
+            }
+            // The classes a source set compiles are what the task must run: a build that narrows testClassesDirs
+            // (testClassesDirs.asFileTree.matching { exclude ... }, files()) keeps test classes out of the run, and
+            // the census would judge only what is left. More directories than the source set's are judged too.
+            def testSet = sourceSets.getByName(name == 'test' ? 'test' : 'archTest')
+            // where the source set's compile tasks write: the build controls testClassesDirs and the source set's
+            // output.classesDirs alike (output.classesDirs.setFrom(files()) emptied both), not where javac writes
+            def compiled = ['java', 'kotlin', 'groovy']
+                    .collect { tasks.findByName(testSet.getCompileTaskName(it))?.destinationDirectory?.getOrNull()?.asFile }
+                    .findAll { it != null } as Set
+            def listed = task.testClassesDirs.files
+            if (!listed.containsAll(compiled)) {
+                throw new GradleException("gauntlet: ${task.path} runs the test classes in ${listed ?: 'nothing'}, " +
+                        "not the classes its source set compiles (${compiled.join(', ')}): a narrowed testClassesDirs " +
+                        "keeps test classes out of the run. Leave testClassesDirs as the source set's output.")
+            }
+            // the source sets that compile into the task's classes: their roots name the source file of a class
+            def dirs = listed.findAll { !it.isFile() }
+            def roots = sourceSets.findAll { set -> set.output.classesDirs.files.any { it in dirs } }
+                    .collectMany { it.allSource.srcDirs as List }
+            args '--task', name, '--classes-file', pathList("census-${name}-classes", dirs*.absolutePath),
+                    '--sources-file', pathList("census-${name}-sources", roots*.absolutePath)
+            // A test source its compile task leaves out (sourceSets.test.java.exclude, compileTestJava { exclude })
+            // has no class: nothing above could miss it, and nothing would ever run it. Java sources: the source
+            // set's directories on disk against what the compile task compiles.
+            // The conventional directory (src/test/java) counts even when the build moved the source set's
+            // directories elsewhere (srcDirs = []): a test there would compile and run in a plain build.
+            def compileInputs = tasks.getByName(testSet.compileJavaTaskName).source.files
+            def notCompiled = ((testSet.java.srcDirs as List) + [file("src/${testSet.name}/java")]).unique()
+                    .findAll { it.isDirectory() }
+                    .collectMany { dir -> fileTree(dir) { include '**/*.java' }.files as List }.unique()
+                    .findAll { !(it.name in ['package-info.java', 'module-info.java']) && !(it in compileInputs) }
+            args '--not-compiled-file', pathList("census-${name}-not-compiled", notCompiled*.absolutePath)
+            // Executed, UP-TO-DATE or FROM-CACHE: the directory holds the results of these very inputs (a run deletes
+            // the TEST-*.xml an earlier one wrote; the filters are inputs). SKIPPED (onlyIf, enabled = false): the
+            // task ran nothing in this build, whatever an earlier run left there.
+            def outcome = task.state.skipped ? task.state.skipMessage : null
+            if (outcome in [null, 'UP-TO-DATE', 'FROM-CACHE']) {
+                args '--results', xml.outputLocation.get().asFile.absolutePath
+            } else {
+                args '--not-run', outcome
+            }
+        }
+    }
+}
+
+def configureCucumber = { Test task, File features ->
+    task.testClassesDirs = sourceSets.acceptanceTest.output.classesDirs
+    task.classpath = sourceSets.acceptanceTest.runtimeClasspath
+    task.useJUnitPlatform { includeEngines 'cucumber' }
+    // cucumber.features is a comma-separated list: a directory under "/home/me/Acme, Inc" goes relative to the
+    // project directory, where its test JVM then starts
+    if (features.absolutePath.contains(',')) {
+        task.workingDir = projectDir
+        task.systemProperty 'cucumber.features', relativeTo(projectDir, features)
+    } else {
+        task.systemProperty 'cucumber.features', features.absolutePath
+    }
+    task.systemProperty 'cucumber.publish.quiet', 'true'
+    if (glue) {
+        task.systemProperty 'cucumber.glue', glue
+    }
+}
+def hasFeatures = { File dir -> dir.exists() && Files.walk(dir.toPath()).withCloseable { s -> s.anyMatch { it.toString().endsWith('.feature') } } }
+
+// Cucumber's message stream (cucumber.plugin message:FILE) is the record of what a run did: every scenario it ran, the
+// feature file and line it came from, when it started and when it finished. acceptanceCheck counts it against the
+// scenarios the feature files define, gherkinMutation judges by it the order the mutants ran in - what the run did,
+// whatever its settings said. One stream per test JVM: a retry (the test-retry plugin) runs each round in a JVM of its
+// own, which would write the file anew. So a JVM's stream moves aside once Gradle reports the JVM done - its suite
+// right below the root of the run ("Gradle Test Executor 2"), which Gradle reports before it starts the next round.
+def cucumberMessages = { Test task, File dir ->
+    def current = new File(dir, 'current.ndjson')
+    def jvms = 0
+    task.outputs.dir(dir).withPropertyName('cucumberMessages')
+    task.doFirst {
+        dir.deleteDir()
+        dir.mkdirs()
+    }
+    task.afterSuite { TestDescriptor suite, TestResult result ->
+        if (suite.parent != null && suite.parent.parent == null && current.isFile()) {
+            Files.move(current.toPath(), new File(dir, "jvm-${++jvms}.ndjson").toPath())
+        }
+    }
+    return current
+}
+// junit-platform.properties of one classpath entry (a directory or a jar), or null
+def platformProperties = { File entry ->
+    def properties = null
+    if (entry.isDirectory() && new File(entry, 'junit-platform.properties').isFile()) {
+        properties = new Properties()
+        new File(entry, 'junit-platform.properties').withInputStream { properties.load(it) }
+    } else if (entry.isFile() && entry.name.endsWith('.jar')) {
+        try {
+            new java.util.zip.ZipFile(entry).withCloseable { jar ->
+                def found = jar.getEntry('junit-platform.properties')
+                if (found != null) {
+                    properties = new Properties()
+                    jar.getInputStream(found).withCloseable { properties.load(it) }
+                }
+            }
+        } catch (java.util.zip.ZipException notAJar) {     // the class loader skips it as well
+        }
+    }
+    return properties
+}
+// The cucumber.plugin of the task's test JVMs: the project's own plugins stay - of a system property of the task, else
+// of the first junit-platform.properties on its classpath, where JUnit Platform reads them - and the stream joins them.
+// Gradle keeps a -D of jvmArgs as a system property, so it stays; a project's argument provider is overridden.
+// Cucumber splits the list at commas: a stream under a directory named with one goes relative to the working
+// directory of the JVM.
+def cucumberPlugins = { Test task, File stream ->
+    def own = task.systemProperties['cucumber.plugin']?.toString()
+    if (own == null) {
+        own = task.classpath.files.findResult { platformProperties(it) }?.getProperty('cucumber.plugin')
+    }
+    def path = stream.absolutePath.contains(',') ? relativeTo(task.workingDir, stream) : stream.absolutePath
+    // entry by entry: Cucumber alone drops an empty last entry (`pretty,`), but not one in the middle of a list
+    def plugins = (own ?: '').split(',').collect { it.trim() }.findAll { it }
+    return '-Dcucumber.plugin=' + (plugins + ['message:' + path]).join(', ')
+}
+// What the gates need of every Cucumber run they judge, whatever the project's settings say. The steps execute: a dry
+// run (cucumber.execution.dry-run) reports every step passed without running the glue, and the stream cannot tell.
+// Cucumber discovers the features as the root engine: a @Suite setup turns that off, and then no scenario runs.
+def cucumberRun = ['cucumber.execution.dry-run': 'false', 'cucumber.junit-platform.discovery.as-root-engine': 'true']
+// the last -D the test JVM of a finished Test task got for a key, as Gradle lists the arguments
+def lastSystemProperty = { Test task, String key ->
+    def values = task.allJvmArgs.findAll { it.startsWith("-D${key}=") }
+    values ? values[-1].substring(key.length() + 3) : 'unset'
+}
+// _JAVA_OPTIONS of the test JVM's environment: the JVM reads it after the command line, so a -Dcucumber.* there beats
+// every -D the kit passes (dry-run, the plugin, the order), and Gradle's argument list does not show it
+def cucumberInJavaOptions = { Test task ->
+    def options = task.environment['_JAVA_OPTIONS']?.toString() ?: ''
+    (options =~ /-Dcucumber\.[^\s=]+=?\S*/).collect { "_JAVA_OPTIONS ${it}".toString() }
+}
+def acceptanceMessages = buildDirFile('cucumber-messages/acceptanceTest')
+
+tasks.register('acceptanceTest', Test) {
+    group = 'gauntlet'
+    description = 'Runs the Gherkin acceptance tests (Cucumber) from ' + featuresPath
+    configureCucumber(it, featuresDir)
+    // the features are passed as a system property, which Gradle does not track by content: without this
+    // input a change to only the feature files leaves acceptanceTest UP-TO-DATE and the new spec never runs.
+    inputs.dir(featuresDir).optional().withPathSensitivity(PathSensitivity.RELATIVE)
+    testLogging { events 'failed'; exceptionFormat = 'full' }
+    onlyIf { task -> hasFeatures(featuresDir) || skippedByTheKit(task, 'no feature file') }
+    declareInputs(it, acceptanceInputs, 'acceptanceInputs')
+    declareEnvInputs(it, acceptanceEnvKeys, 'acceptanceEnv')
+    mustRunAfter 'archTest'
+    finalizedBy 'acceptanceCheck'
+    // acceptanceCheck must judge this run only, never results a previous run left behind
+    def results = reports.junitXml.outputLocation.get().asFile
+    doFirst { results.deleteDir(); results.mkdirs() }
+    def stream = cucumberMessages(it, acceptanceMessages)
+    doFirst { Test task ->
+        // Cucumber finds the scenarios by cucumber.features, not by the test classes Gradle hands each fork: forks in
+        // parallel (a maxParallelForks for every Test task) each ran every scenario, at the same time, and wrote one
+        // message stream at once. One at a time, every fork still runs them all.
+        task.maxParallelForks = 1
+        // at execution, as for gherkinMutantsRun: the provider reads the project's plugins as the JVM will get them
+        task.jvmArgumentProviders.add({ cucumberRun.collect { key, value -> "-D${key}=${value}".toString() } +
+                [cucumberPlugins(task, stream)] } as CommandLineArgumentProvider)
+    }
+    // After the run, where no doFirst can change them any more: a doFirst of the project's own that drops the kit's
+    // provider (one registered before apply from) would let a dry run pass every scenario.
+    doLast { Test task ->
+        def wrong = cucumberRun.findAll { key, value -> lastSystemProperty(task, key) != value }
+                .collect { key, value -> "${key}=${lastSystemProperty(task, key)}" } + cucumberInJavaOptions(task)
+        if (wrong) {
+            throw new GradleException("gauntlet: acceptanceTest ran with ${wrong.join(', ')}: the gates judge scenarios " +
+                    "whose steps executed. A doFirst of the project's own changed what the kit set (one registered " +
+                    "before apply from: tasks.withType(Test), a convention plugin, allprojects, an init script), or " +
+                    "_JAVA_OPTIONS of the task's environment overrides it - keep both off acceptanceTest.")
+        }
+    }
+}
+
+tasks.register('acceptanceCheck', Exec) {
+    group = 'gauntlet'
+    description = 'Fails when scenarios were skipped (aborted by an assumption or a skipped step) - Gradle would pass them - ' +
+            'when feature files exist but no scenario ran, or when a scenario they define did not run.'
+    def results = buildDirFile('test-results/acceptanceTest')
+    executable javaBin
+    args sourceUtf8, "${tools}/GherkinMutator.java", 'no-skipped', '--results', results.absolutePath,
+            '--features', featuresDir.absolutePath, '--messages', acceptanceMessages.absolutePath,
+            '--root', projectDir.absolutePath, '--allowlist', configFile('integrity-allowlist.txt').absolutePath
+    doFirst {
+        args '--slow-top', resolveGherkinSlowTop().toString()
+        // The results and the stream on disk are this build's only when acceptanceTest is part of it and ran (or is
+        // UP-TO-DATE on these very inputs): left out with -x, they are an earlier run's; skipped (a project's onlyIf,
+        // enabled = false), they are gone - then no scenario ran.
+        def acceptance = tasks.getByName('acceptanceTest')
+        if (!gradle.taskGraph.hasTask(acceptance)) {
+            throw new GradleException("gauntlet: acceptanceCheck judges the acceptance run of this build, and " +
+                    "${acceptance.path} is not part of it (left out with -x, or not asked for): run them together.")
+        }
+        if (acceptance.state.skipped && !(acceptance.state.skipMessage in ['UP-TO-DATE', 'FROM-CACHE'])) {
+            results.deleteDir()
+            acceptanceMessages.deleteDir()
+        }
+    }
+}
+
+
+g.putAll([
+        configureCucumber    : configureCucumber,
+        hasFeatures          : hasFeatures,
+        cucumberMessages     : cucumberMessages,
+        platformProperties   : platformProperties,
+        cucumberPlugins      : cucumberPlugins,
+        cucumberRun          : cucumberRun,
+        cucumberInJavaOptions: cucumberInJavaOptions,
+        acceptanceMessages   : acceptanceMessages,
+])
