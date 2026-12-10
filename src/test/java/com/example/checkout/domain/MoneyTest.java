@@ -72,4 +72,11 @@ class MoneyTest {
         assertNotEquals(Money.parse("10"), "10.00");
         assertEquals(new BigDecimal("10.00"), Money.parse("10").amount());
     }
+
+    @Test
+    void distinctAmountsHaveDistinctHashCodesAndBlankIsReportedAsEmpty() {
+        assertNotEquals(Money.parse("10").hashCode(), Money.parse("10.01").hashCode());
+        IllegalArgumentException blank = assertThrows(IllegalArgumentException.class, () -> Money.parse("  "));
+        assertEquals("the amount is empty", blank.getMessage());
+    }
 }

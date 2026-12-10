@@ -4,6 +4,7 @@ import com.example.checkout.adapter.web.ApiViews.OrderView;
 import com.example.checkout.adapter.web.ApiViews.PlaceOrderRequest;
 import com.example.checkout.application.CheckoutException;
 import com.example.checkout.application.OrderService;
+import java.util.Optional;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -29,7 +30,9 @@ class OrderController {
         if (request.cartId() == null || request.cartId().isBlank()) {
             throw CheckoutException.invalid("cartId");
         }
-        return OrderView.of(orders.place(request.cartId()));
+        return OrderView.of(orders.place(
+                request.cartId(),
+                Optional.ofNullable(request.maxTotal()).map(OrderMaxTotal::parse)));
     }
 
     @GetMapping("/{orderId}")

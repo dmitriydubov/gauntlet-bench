@@ -2,6 +2,7 @@ package com.example.checkout.adapter.web;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -9,9 +10,15 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.Set;
 import java.util.UUID;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import tools.jackson.databind.JsonNode;
@@ -93,6 +100,118 @@ class ApiTest {
         assertError(post("/api/carts/" + cartId + "/items", "{\"sku\":\"NONE\",\"quantity\":1}"), 404, "NOT_FOUND");
         assertError(post("/api/orders", "{}"), 400, "VALIDATION");
         assertError(post("/api/orders", "{\"cartId\":\"" + cartId + "\"}"), 422, "EMPTY_CART");
+    }
+
+    @Test
+    @Tag("risk-contract")
+    @DisplayName("AC-1: POST /api/orders без maxTotal и с maxTotal: null сохраняет прежний контракт")
+    void orderWithoutMaxTotalOrNullMaxTotalKeepsContract() throws Exception {
+        String cartId = filledCart541();
+
+        Reply omitted = post("/api/orders", "{\"cartId\":\"" + cartId + "\"}");
+        Reply explicitNull = post("/api/orders", "{\"cartId\":\"" + cartId + "\",\"maxTotal\":null}");
+
+        for (Reply reply : new Reply[] {omitted, explicitNull}) {
+            assertEquals(201, reply.status(), reply.body());
+            JsonNode json = reply.json();
+            assertEquals(6, json.size(), reply.body());
+            assertEquals(cartId, json.get("cartId").asString());
+            assertEquals("541.00", json.get("subtotal").asString());
+            assertEquals("541.00", json.get("total").asString());
+            assertEquals(2, json.get("items").size());
+            Instant.parse(json.get("createdAt").asString());
+        }
+    }
+
+    @Test
+    @Tag("risk-money")
+    @DisplayName("AC-2: POST /api/orders принимает maxTotal равный сумме и больше суммы (строкой и числом)")
+    void orderWithEqualOrHigherMaxTotalSucceeds() throws Exception {
+        String cartId = filledCart541();
+
+        Reply exact = post("/api/orders", "{\"cartId\":\"" + cartId + "\",\"maxTotal\":\"541.00\"}");
+        Reply higher = post("/api/orders", "{\"cartId\":\"" + cartId + "\",\"maxTotal\":600.00}");
+
+        assertEquals(201, exact.status(), exact.body());
+        assertEquals("541.00", exact.json().get("total").asString());
+        assertEquals(201, higher.status(), higher.body());
+        assertEquals("541.00", higher.json().get("total").asString());
+    }
+
+    @Test
+    @Tag("risk-money")
+    @DisplayName("AC-3: POST /api/orders при превышении maxTotal отвечает 422 MAX_TOTAL_EXCEEDED и не меняет корзину")
+    void orderExceedingMaxTotalIsRefusedAndCartUnchanged() throws Exception {
+        String cartId = filledCart541();
+
+        Reply refused = post("/api/orders", "{\"cartId\":\"" + cartId + "\",\"maxTotal\":\"540.99\"}");
+        assertErrorDetail(refused, 422, "MAX_TOTAL_EXCEEDED", "541.00");
+
+        Reply cart = get("/api/carts/" + cartId);
+        assertEquals(200, cart.status(), cart.body());
+        assertEquals("541.00", cart.json().get("subtotal").asString());
+        assertEquals(2, cart.json().get("items").size());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0", "\"0.00\"", "\"-0.00\"", "\"-10.00\"", "\"100.005\"", "\"1000000000.00\""})
+    @Tag("risk-money")
+    @DisplayName("AC-4: невалидный maxTotal отклоняется с 400 VALIDATION detail=maxTotal до поиска корзины")
+    void invalidMaxTotalIsRefusedWithValidationField(String maxTotalJson) throws Exception {
+        Reply reply = post("/api/orders", "{\"cartId\":\"missing-cart\",\"maxTotal\":" + maxTotalJson + "}");
+        assertErrorDetail(reply, 400, "VALIDATION", "maxTotal");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"\"abc\"", "{}", "[]"})
+    @DisplayName("AC-5: нечисловой JSON-тип в maxTotal отклоняется с 400 VALIDATION detail=body")
+    void nonNumericMaxTotalIsRefusedAsUnreadableBody(String maxTotalJson) throws Exception {
+        String cartId = filledCart541();
+        Reply reply = post("/api/orders", "{\"cartId\":\"" + cartId + "\",\"maxTotal\":" + maxTotalJson + "}");
+        assertErrorDetail(reply, 400, "VALIDATION", "body");
+    }
+
+    @Test
+    @Tag("risk-input-cost")
+    @DisplayName("AC-6: экстремальные экспоненты и 100-значные числа в maxTotal отклоняются быстро с 400 VALIDATION")
+    void extremeMaxTotalValuesAreRefusedFast() {
+        String hundredDigits = "1" + "0".repeat(99);
+        String[] payloads = {
+            "1E+20000000", "1E-20000000", "\"1E+20000000\"", "\"1E-20000000\"",
+            hundredDigits, "\"" + hundredDigits + "\""
+        };
+        assertTimeoutPreemptively(Duration.ofSeconds(2), () -> {
+            for (String maxTotalJson : payloads) {
+                Reply reply = post("/api/orders", "{\"cartId\":\"any-cart\",\"maxTotal\":" + maxTotalJson + "}");
+                assertError(reply, 400, "VALIDATION");
+                String detail = reply.json().get("detail").asString();
+                assertTrue(Set.of("maxTotal", "body").contains(detail), reply.body());
+            }
+        });
+    }
+
+    @Test
+    @DisplayName("AC-7: пустая корзина с валидным maxTotal отклоняется с 422 EMPTY_CART")
+    void emptyCartWithValidMaxTotalReturnsEmptyCart() throws Exception {
+        String cartId = post("/api/carts", "").json().get("id").asString();
+        Reply reply = post("/api/orders", "{\"cartId\":\"" + cartId + "\",\"maxTotal\":\"100.00\"}");
+        assertErrorDetail(reply, 422, "EMPTY_CART", cartId);
+    }
+
+    private String filledCart541() throws Exception {
+        String tea = sku();
+        String cup = sku();
+        post("/api/products", product(tea, "120.50", false));
+        post("/api/products", product(cup, "300", true));
+        String cartId = post("/api/carts", "").json().get("id").asString();
+        post("/api/carts/" + cartId + "/items", "{\"sku\":\"" + tea + "\",\"quantity\":2}");
+        post("/api/carts/" + cartId + "/items", "{\"sku\":\"" + cup + "\",\"quantity\":1}");
+        return cartId;
+    }
+
+    private static void assertErrorDetail(Reply reply, int status, String code, String detail) {
+        assertError(reply, status, code);
+        assertEquals(detail, reply.json().get("detail").asString(), reply.body());
     }
 
     private static String sku() {

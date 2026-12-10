@@ -9,6 +9,7 @@ import com.example.checkout.adapter.memory.InMemoryCartRepository;
 import com.example.checkout.adapter.memory.InMemoryProductCatalog;
 import com.example.checkout.domain.Cart;
 import com.example.checkout.domain.Money;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
@@ -51,5 +52,30 @@ class CartServiceTest {
         CheckoutException e = assertThrows(CheckoutException.class, () -> service.addItem(cart.id(), "NONE", 1));
         assertEquals("product NONE", e.detail());
         assertTrue(service.get(cart.id()).isEmpty());
+    }
+
+    @Test
+    void addingAnItemPersistsTheUpdatedCart() {
+        new CatalogService(products).create("TEA-1", "Tea", "10.00", false);
+        AtomicInteger saves = new AtomicInteger();
+        CartRepository tracking = new CartRepository() {
+            @Override
+            public void save(Cart cart) {
+                saves.incrementAndGet();
+                carts.save(cart);
+            }
+
+            @Override
+            public Optional<Cart> find(String id) {
+                return carts.find(id);
+            }
+        };
+        CartService tracked = new CartService(tracking, products, () -> "cart-" + counter.incrementAndGet());
+        Cart cart = tracked.create();
+        int savesBefore = saves.get();
+
+        tracked.addItem(cart.id(), "TEA-1", 1);
+
+        assertEquals(savesBefore + 1, saves.get());
     }
 }

@@ -4,6 +4,7 @@ import com.example.checkout.domain.Cart;
 import com.example.checkout.domain.CartLine;
 import com.example.checkout.domain.Order;
 import com.example.checkout.domain.Product;
+import java.math.BigDecimal;
 import java.util.List;
 
 /**
@@ -47,7 +48,7 @@ final class ApiViews {
         }
     }
 
-    record PlaceOrderRequest(String cartId) {
+    record PlaceOrderRequest(String cartId, BigDecimal maxTotal) {
     }
 
     record OrderView(String id, String cartId, List<LineView> items, String subtotal, String total, String createdAt) {

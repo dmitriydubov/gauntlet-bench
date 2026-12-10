@@ -37,7 +37,7 @@
 | `POST /api/carts` | — | 201, корзина |
 | `POST /api/carts/{cartId}/items` | `{"sku", "quantity"}` | 200, корзина |
 | `GET /api/carts/{cartId}` | — | 200, корзина |
-| `POST /api/orders` | `{"cartId"}` | 201, заказ; 422 `EMPTY_CART` |
+| `POST /api/orders` | `{"cartId", "maxTotal"?}` | 201, заказ; 422 `EMPTY_CART`, `MAX_TOTAL_EXCEEDED` |
 | `GET /api/orders/{orderId}` | — | 200, заказ |
 
 Корзина: `{"id", "items": [{"sku", "name", "price", "quantity", "total", "promotional"}], "subtotal"}`.
