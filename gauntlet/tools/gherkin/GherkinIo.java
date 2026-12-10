@@ -457,8 +457,11 @@ final class GherkinIo {
         }
     }
 
-    /** One line of the integrity allowlist: a path glob relative to the project, an optional 1-based line, and a rule id. */
-
+    /**
+     * One line of the integrity allowlist: a path glob relative to the project, an optional 1-based line, and a rule id,
+     * read from the end as IntegrityCheck reads it - the rule id is the last token when it looks like one ([A-Z] and
+     * digits) and the glob all before it, so a path may hold spaces; otherwise the first token and the second.
+     */
     static List<Allow> readAllowlist(Path file) throws IOException {
         List<Allow> list = new ArrayList<>();
         if (file == null || !Files.isRegularFile(file)) {
@@ -469,14 +472,17 @@ final class GherkinIo {
             String line = raw.replaceAll("#.*$", "").trim();
             String[] parts = line.split("\\s+");
             if (!line.isEmpty() && parts.length >= 2) {
-                String glob = parts[0];
+                String last = parts[parts.length - 1];
+                boolean fromEnd = ALLOW_RULE.matcher(last).matches();
+                String glob = fromEnd ? line.substring(0, line.length() - last.length()).trim() : parts[0];
                 int allowLine = -1;
                 Matcher lm = ALLOW_LINE_SUFFIX.matcher(glob);
                 if (lm.matches()) {
                     glob = lm.group(1);
                     allowLine = Integer.parseInt(lm.group(2));
                 }
-                list.add(new Allow(FileSystems.getDefault().getPathMatcher("glob:" + glob), allowLine, parts[1]));
+                list.add(new Allow(FileSystems.getDefault().getPathMatcher("glob:" + glob), allowLine,
+                        fromEnd ? last : parts[1]));
             }
         }
         return list;
@@ -488,7 +494,8 @@ final class GherkinIo {
 
     static boolean allowed(String path, int line, String ruleId, List<Allow> allows) {
         for (Allow a : allows) {
-            if (a.ruleId().equals(ruleId) && (a.line() < 0 || a.line() == line) && a.matcher().matches(Path.of(path))) {
+            boolean lineOk = ruleId.equals("F4") ? (line > 0 && a.line() == line) : (a.line() < 0 || a.line() == line);
+            if (a.ruleId().equals(ruleId) && lineOk && a.matcher().matches(Path.of(path))) {
                 return true;
             }
         }

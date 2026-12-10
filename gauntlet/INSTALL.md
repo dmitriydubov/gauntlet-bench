@@ -1,11 +1,13 @@
 # Установка gauntlet в этот сервис
 
 Инструкция для Claude Code: выполняется в первой сессии по запросу «выполни gauntlet/INSTALL.md».
-Цель сессии: после неё `./gradlew gauntlet` зелёный на **текущем** коде, хуки и роли подключены,
-PR открыт. Бизнес-код и существующие тесты не менять: всё, что найдено про старый код, идёт в отчёт.
+Цель сессии: после неё `./gradlew gauntlet` зелёный на **текущем** коде, правила ежедневной работы
+`gauntlet/RULES.md` заполнены, хуки, роли и `CODEOWNERS` подключены, PR открыт. Бизнес-код и существующие тесты не
+менять: всё, что найдено про старый код, идёт в отчёт. Проект с установленным набором (4.x или 5.0) — сначала раздел «Обновление набора» в конце.
 
-Порядок важен: хуки становятся активны в момент появления `.claude/settings.json` (шаг 7) — после
-этого `gauntlet/` для агентов доступен только на чтение. Поэтому вся настройка делается до шага 7.
+Порядок важен: хуки становятся активны в момент появления `.claude/settings.json` (шаг 7) в режиме `refactor`
+(`GAUNTLET_MODE=refactor`) — тогда `gauntlet/` для агентов доступен только на чтение. В ежедневном режиме хуки
+выключены, файлы владельца охраняют проверки GitHub. Вся настройка делается до шага 7.
 
 ## 0. Какие сборки охраняет gauntlet
 Если в корне репозитория лежит `build.gradle(.kts)` и `gradlew` — это и есть сборка, `module` остаётся
@@ -126,8 +128,16 @@ PIT оставляет тесту прежние вердикты. Гейт от
 прогоне (шаг 6) мутировать нечего, и PIT не запускается.
 
 ## 5. Приёмочные тесты
-- Скопируй `gauntlet/templates/acceptanceTest/java/.../CucumberSpringConfiguration.java` в
-  `src/acceptanceTest/java/<пакет из acceptance.glue>/` и поправь `package`.
+В Claude Code приёмка на Gherkin в новом проекте не ставится: каждому критерию задачи пишется модульный или
+интеграционный тест (`gauntlet/RULES.md`, раздел «Тесты вместо Gherkin»).
+- Создай пустой каталог фич `src/acceptanceTest/resources/features/` с файлом `.gitkeep`. Шаблоны
+  `gauntlet/templates/acceptanceTest/` не копируй, glue не добавляй; зависимости Cucumber объявляет конфигурация
+  `acceptanceTest` набора, как в 4.x, — свои не добавляй. На таком проекте
+  `acceptanceTest` пропускается (`no feature file`), `acceptanceCheck` пишет `no feature files … nothing to check`,
+  `gherkinMutantsRun` пропускается (`no Examples value in scope`). Каталог не удаляй: без него `acceptanceCheck` и
+  `gherkinMutants` красные — так набор отличает проект без фич от опечатки в `acceptance.features`.
+- Если фичи и glue в проекте уже есть, они остаются регрессией: `acceptanceTest` гоняет их в `gauntletFast`, а
+  `gherkinMutation` проверяет изменённые сценарии. Для такого проекта действуют пункты ниже.
 - Step-классы (glue) живут только в `src/acceptanceTest/java`. Правку glue в другом месте (отдельный модуль, общий
   source set шагов) область `changed` не видит, и `gherkinMutation` проверит пустое множество.
 - Если сборка настраивает все задачи `Test` в `doFirst` (параллель, `maxParallelForks`, `forkEvery`, провайдеры
@@ -143,16 +153,15 @@ PIT оставляет тесту прежние вердикты. Гейт от
   `acceptanceTest` или его зависимости раньше строки `apply`, добавь Jackson сам:
   `acceptanceTestRuntimeOnly 'tools.jackson.core:jackson-databind'` или Jackson 2 —
   `com.fasterxml.jackson.core:jackson-databind` вместе с `com.fasterxml.jackson.datatype:jackson-datatype-jdk8`.
-- Если контексту нужны PostgreSQL, RabbitMQ и т. п. — добавь в этот класс Testcontainers так же, как в
-  существующих интеграционных тестах (`@ServiceConnection` / `@DynamicPropertySource`). На полном прогоне
+- Если контексту приёмки нужны PostgreSQL, RabbitMQ и т. п., Testcontainers подключаются в её
+  `CucumberSpringConfiguration` так же, как в существующих интеграционных тестах (`@ServiceConnection` /
+  `@DynamicPropertySource`). На полном прогоне
   `gherkinMutation` сценарии выполняются тысячами подряд в одном JVM, поэтому держи `@Before`/`@After` быстрыми:
   очищай только непустые таблицы (проверкой `EXISTS` перед `TRUNCATE`), восстановление отказов стенда (пауза контейнера,
   сброс блокировки лидера, повторная подписка слушателей брокера) запускай в `@After` только если в сценарии реально
   вызывался шаг инжекции отказа (снимая флаг отказа лишь после полной переподписки слушателей), а тестовые очереди
   RabbitMQ дренируй циклом `basicGet` вместо `channel.queuePurge` (тысячи `queue.purge` на классической очереди
   RabbitMQ 4.1 копят `/` в пути сегмента индекса до `{error,enametoolong}`).
-- Пример фичи `templates/.../example_discount.feature` **не копируй**: это только образец формата.
-  Каталог `src/acceptanceTest/resources/features/` создай пустым (файл `.gitkeep`).
 
 ## 6. Первый прогон
 `./gradlew gauntlet --continue` (из каталога сборки). Изменённых main-классов в этой ветке нет, поэтому Checkstyle, CRAP,
@@ -183,14 +192,27 @@ DRY, PIT и Gherkin-мутация проверят пустое множест�
 инструментов. Просмотри diff манифестов сборки: там только подключение Gauntlet, никаких обновлений версий
 приложения или его зависимостей. Такое обновление прекращает установку и уходит владельцу отдельным решением.
 
-## 7. Подключение хуков — последним
-Обнови строки `gauntlet/SOURCES.md` под фактические версии стека из шага 1 (и приложи предметные источники в раздел
-«Предметная область» `gauntlet/CLAUDE.md`). Сначала `python3 gauntlet/hooks/selftest.py` — самопроверка хуков на этой VM, ожидается `0 failed`.
-Затем `bash gauntlet/install.sh`. Скрипт создаст `.claude/settings.json` (включая `SubagentStop` для `hardener` и
+## 7. Правила, документы и подключение — последним
+**Правила ежедневной работы.** Заполни места шаблона `gauntlet/RULES.md` фактами проекта: раздел «Проект» — 2–4 строки о
+сервисе, модули, документы; раздел «Жёсткие правила», правило 5 — значения лимитов из `gauntlet/config/checkstyle.xml`,
+`pmd-ruleset.xml` и `gauntlet.properties`. Остальной текст не меняй; файл не длиннее 6 000 символов
+(`python3 gauntlet/tools/prose_check.py gauntlet/RULES.md`).
+
+**Новый проект** (кода сервиса ещё нет или он не описан): `README.md` (пакеты, соглашения, HTTP API),
+`docs/operations.md` (запуск, переменные окружения, контур), каркас пакетов по `architecture.properties`. Приёмка на
+Gherkin не ставится (шаг 5).
+
+**Подключение.** Обнови строки `gauntlet/SOURCES.md` под фактические версии стека из шага 1 (и приложи предметные источники в раздел
+«Предметная область» `gauntlet/PROCESS.md`). Сначала `python3 gauntlet/hooks/selftest.py` — самопроверка хуков на этой VM, ожидается `0 failed`.
+Затем `GAUNTLET_CODEOWNER=@<владелец> bash gauntlet/install.sh` (`@user` или `@org/team` из запроса владельца; не
+назван — спроси). Скрипт создаст `.claude/settings.json` (включая `SubagentStop` для `hardener` и
 `report_check.py --hook` на `PreToolUse` `SubagentHandback` и `SubagentStop` для `checker`), `.claude/agents/` (роли specifier,
 hardener, reviewer и `checker` — она исполняет карточки сабагентов только для чтения),
-`.github/workflows/gauntlet.yml`, `.github/workflows/gauntlet-kit.yml` и добавит `@gauntlet/CLAUDE.md` в
-корневой `CLAUDE.md` (существующие роли/workflow не перезаписывает: при отличиях создаёт `*.gauntlet.new`;
+`.github/workflows/gauntlet.yml`, `.github/workflows/gauntlet-kit.yml`, `.github/CODEOWNERS` из
+`gauntlet/templates/CODEOWNERS` (владелец путей набора и агентов; если `CODEOWNERS` уже есть в `.github/`, в корне
+или в `docs/` — рядом с ним `CODEOWNERS.gauntlet.new`: слей строки в существующий файл и удали копию) и добавит
+`@gauntlet/RULES.md` первой строкой корневого `CLAUDE.md` — вне любого блока кода (строку `@gauntlet/CLAUDE.md` набора 4.x
+заменит на месте, действующий импорт вне блоков кода и фрагментов в обратных кавычках не повторит); существующие роли/workflow не перезаписывает: при отличиях создаёт `*.gauntlet.new`;
 просмотри новую штатную версию, слей её с пользовательскими правками и удали сгенерированную копию; проектные
 ограничения ролей вместо правки штатных ролей — в `gauntlet/config/role-policy.md`, его роли читают сами и он только
 ужесточает правила набора; публичные репозитории в облаке для сборки, которая читает только `publicRepositories`, —
@@ -201,9 +223,14 @@ hardener, reviewer и `checker` — она исполняет карточки �
   настоящий путь, и файл по ссылке агенты могли бы менять) — замени ссылку настоящим файлом или каталогом;
 - `settings.json`, который не объект, каталог или запись в нём не того типа (`hooks`, событие, группа, хук,
   `command`, `permissions`, `allow`/`deny`) — сообщение называет запись, исправь её.
-После этого шага `gauntlet/`, `.claude/`, `CLAUDE.md` и файлы других агентных инструментов (`AGENTS.md`, `.codex/`,
-`.gemini/`, `.agents/`, `.grok/`, `.kimi-code/`, `.qwen/`, `.mcp.json` и др., `gauntlet/README.md`, раздел 5) не
-редактируй: их охраняет guard.
+После этого шага `gauntlet/`, `.claude/`, `CLAUDE.md`, `CODEOWNERS` и файлы других агентных инструментов
+(`AGENTS.md`, `.codex/`, `.gemini/`, `.agents/`, `.grok/`, `.kimi-code/`, `.qwen/`, `.mcp.json` и др.,
+`gauntlet/README.md`, раздел 5) не редактируй: в режиме `refactor` их охраняет guard, в ежедневном —
+`gauntlet kit unchanged` и `CODEOWNERS`.
+
+**Облачные среды** (настраивает владелец, в отчёт — что настроить): основная — без `GAUNTLET_MODE` (ежедневный
+режим) и `<repo> refactor` — с `GAUNTLET_MODE=refactor` (`gauntlet/REFACTOR.md`). В обеих —
+`ORG_GRADLE_PROJECT_publicRepositories=true`, если сборка читает это свойство (`gauntlet/REFERENCE.md`, раздел 1).
 
 ## 8. Коммит, push, PR
 `git add -A && git commit -m "chore: install the gauntlet"`, `git push -u origin HEAD`, затем
@@ -219,9 +246,62 @@ hardener, reviewer и `checker` — она исполняет карточки �
 - замер ресурсов этой машины (`python3 gauntlet/hooks/host_sizing.py`) и однократный вопрос владельцу, сохранять ли
   рекомендованный профиль `gherkin.shards`/`pit.threads` вне git (`${XDG_CONFIG_HOME:-~/.config}/gauntlet/host.properties`
   или `<git-common-dir>/gauntlet-hook/host.properties`);
+- облачные среды для владельца: основная и `<repo> refactor`, их переменные окружения;
+- защита основной ветки для владельца (`gauntlet/README.md`, раздел 5): обязательные проверки `gauntlet` и
+  `gauntlet kit unchanged` с источником GitHub Actions, «Require review from Code Owners», без прямых push;
+  владелец `CODEOWNERS` и слияние `CODEOWNERS.gauntlet.new`, если он создан;
 - что не удалось прогнать и почему.
 
 Человек прочитает отчёт и смержит PR — это и есть утверждение установки. После merge он делает обязательными
-проверки `gauntlet` и `gauntlet kit unchanged` с источником GitHub Actions (`gauntlet/README.md`, раздел 5).
+проверки `gauntlet` и `gauntlet kit unchanged` с источником GitHub Actions и включает «Require review from Code
+Owners» (`gauntlet/README.md`, раздел 5).
 PR установки проверки `gauntlet kit unchanged` не показывает: в основной ветке ещё нет её workflow. Каждый
 следующий PR обновления набора на ней красный — так задумано: человек читает список файлов и мержит сам.
+
+## Обновление набора
+На проекте с набором 4.x хуки 4.22 вызывают guard напрямую: до перевода хуков на проверку режима он отказывает
+любой записи в `gauntlet/`, `.claude/` и `CLAUDE.md`, в том числе сессии этой инструкции.
+- **Шаг 0 — владелец.** Файлы набора не заменяются распаковкой бандла поверх проекта: она затёрла бы
+  `.claude/settings.json`, корневой `CLAUDE.md` и проектные правки файлов набора. В ветке обновления:
+  1. Распакуй во временные каталоги вне репозитория новый бандл (`<tmp>/new`) и бандл установленной ревизии
+     (`<tmp>/old`) — `gauntlet-kit-bundle.md` из `gauntlet-developer` на коммите этой ревизии; для 4.x её называет PR
+     прежней установки. Набор 5.0 и новее записал ревизию и SHA-256 своего бандла в `.claude/.gauntlet-manifest.json`:
+     тогда вместо `--old <tmp>/old` дай `--kit-repo <клон gauntlet-developer>`, и скрипт найдёт бандл в его истории
+     сам. Распаковщик и `chmod` — по шапке бандла.
+  2. `python3 <tmp>/new/gauntlet/tools/kit_update.py --stage <tmp>/stage --old <tmp>/old --new <tmp>/new --project .`
+     готовит обновление в `<tmp>/stage` и ничего не меняет в проекте: роли, настройки и workflow — в
+     `gauntlet/claude/` и `gauntlet/ci/`; роли и workflow проекта сверяются с прежним бандлом так же, как файлы
+     `gauntlet/` (штатные `install.sh` заменит на месте, изменённые проектом сливаются; `--apply` записывает их версию в
+     `.claude/.gauntlet-manifest.json`, и `*.gauntlet.new` не появляется); файл `gauntlet/`, равный файлу прежнего
+     бандла, заменяется, изменённый
+     проектом — сливается трёхсторонне (строки, где набор только переименовал `gauntlet/CLAUDE.md` в
+     `gauntlet/PROCESS.md`, конфликта не дают); оверлеи `gauntlet/config/<module>/` и существующий `gauntlet/RULES.md`
+     не пишутся. Конфликт скрипт кладёт в каталог этапа с маркерами git и называет файлы и следующую команду. Файлы,
+     которых нет в новом бандле, он перечисляет, а не удаляет.
+  3. Разреши маркеры в файлах `<tmp>/stage/files/…`, затем `python3 <tmp>/new/gauntlet/tools/kit_update.py --apply
+     <tmp>/stage --project .`: перенос в проект; пока маркер остался или файл проекта изменился после `--stage` —
+     отказ без изменений.
+  4. Если `--stage` назвал раздел шаблона новой ревизии, которого нет в существующем `gauntlet/RULES.md` (при
+     обновлении с 5.0 — «Классы риска»), перенеси в файл этот раздел и названные строки других разделов из
+     `<tmp>/new/gauntlet/RULES.md`, сохранив проектные правила.
+  5. `GAUNTLET_BUNDLE=<новый бандл> GAUNTLET_CODEOWNER=@<владелец> bash gauntlet/install.sh` (`GAUNTLET_BUNDLE` —
+     запись ревизии для следующего обновления) из терминала или из сессии облачной среды с
+     `GAUNTLET_GUARD=off` и `GAUNTLET_STOP_HOOK=off`. Скрипт заменяет хуки 4.x командами за проверкой режима без
+     второй копии, сохраняя хуки пользователя, строку `@gauntlet/CLAUDE.md` корневого `CLAUDE.md` — строкой
+     `@gauntlet/RULES.md` (остальные строки файла не меняются), ставит `CODEOWNERS` (шаг 7).
+  6. Закоммить и запушь.
+- Дальше — после шага 0, в сессии `daily` (среда без `GAUNTLET_MODE`) по запросу «выполни gauntlet/INSTALL.md»:
+  проектные части прежнего `gauntlet/CLAUDE.md` — описание репозитория, таблица источников предметной области, проектные
+  правки правил — перенеси в `gauntlet/RULES.md` (разделы «Проект» и «Жёсткие правила»; шаг 7); прежний текст —
+  `git show <коммит до обновления>:gauntlet/CLAUDE.md`. Затем удали прежний `gauntlet/CLAUDE.md`: в 5.0 файл процесса —
+  `gauntlet/PROCESS.md` (по нему работают режим `refactor` и адаптер Antigravity; `kit_update.py` слил в него проектные
+  правки прежнего файла). С адаптером Antigravity корневые `GEMINI.md` (короткий для `daily`, ≤ 8 000 байт) и
+  `.agents/` скопируй из `gauntlet/adapters/antigravity/project/` заново (шаг печатает и `install.sh`, сам он их не
+  копирует) и проверь `python3 gauntlet/adapters/antigravity/agy_hooks.py verify` — проверяет шаблоны и хуки обоих
+  режимов (`daily` и `refactor`; ссылки на полный процесс ведут на `gauntlet/adapters/antigravity/refactor.md` и
+  `gauntlet/PROCESS.md`).
+- `CLAUDE.md` модулей не меняются.
+- Существующие фичи и glue остаются регрессией (шаг 5): `acceptanceTest` гоняет их в `gauntletFast`.
+- Облачные среды и защита основной ветки — как в шагах 7 и 8.
+- PR обновления меняет файлы набора и красный на `gauntlet kit unchanged` — так задумано: мержит владелец, при защите
+  ветки — обходом администратора.

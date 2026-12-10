@@ -1,0 +1,506 @@
+import groovy.json.JsonSlurper
+import java.nio.file.Files
+import org.gradle.api.tasks.PathSensitivity
+
+def g = project.ext.__gauntlet
+def gauntletFile = g.gauntletFile
+def moduleName = g.moduleName
+def setting = g.setting
+def scope = g.scope
+def mergeBase = g.mergeBase
+def featuresDir = g.featuresDir
+def skippedByTheKit = g.skippedByTheKit
+def buildDirFile = g.buildDirFile
+def gateJavaBin = g.gateJavaBin
+def configureCucumber = g.configureCucumber
+def hasFeatures = g.hasFeatures
+def cucumberRun = g.cucumberRun
+def acceptanceInputs = g.acceptanceInputs
+def testInputs = g.testInputs
+def acceptanceEnvKeys = g.acceptanceEnvKeys
+def testEnvKeys = g.testEnvKeys
+def declareInputs = g.declareInputs
+def declareEnvInputs = g.declareEnvInputs
+
+// ------------------------------------------------------------------------------ risk classes (gauntlet/risks.md)
+
+// A trigger of a risk class in the change is closed by a passing test with the class's tag that executes the trigger,
+// or by a waiver (risk-waivers.txt). riskTest and riskAcceptanceTest run only the tests tagged risk-*, with JaCoCo
+// and the kit's JUnit Platform listener, which records each test with its tags and outcome; riskCoverage turns their
+// execution data into XML; riskCensus (gauntlet/tools/risk_map.py --census) builds the risk map of the change and
+// judges it against both. The tags are the classes of gauntlet/risks.md - risk_map.py names the same twelve.
+def riskTags = ['risk-storage', 'risk-input-cost', 'risk-order', 'risk-race', 'risk-atomicity', 'risk-replay',
+                'risk-infra-errors', 'risk-time', 'risk-money', 'risk-state', 'risk-volume', 'risk-contract']
+def riskMapScript = gauntletFile('tools/risk_map.py')
+def riskDir = buildDirFile('gauntlet/risk')
+def riskRecords = { String task -> new File(riskDir, "tests/${task}") }
+def riskTestTasks = ['riskTest', 'riskAcceptanceTest']
+def listenerSource = gauntletFile('risk/GauntletRiskListener.java')
+def listenerDir = new File(riskDir, 'listener')
+def listenerService = 'META-INF/services/org.junit.platform.launcher.TestExecutionListener'
+def isWindows = System.getProperty('os.name', '').toLowerCase(Locale.ROOT).contains('win')
+
+// Python 3 runs the risk map: python3, or python on Windows
+def python = { ->
+    for (String py : (isWindows ? ['python3', 'python'] : ['python3'])) {
+        try {
+            def proc = new ProcessBuilder([py, '-c', 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)'])
+                    .redirectErrorStream(true).start()
+            proc.outputStream.close()
+            proc.inputStream.getText('UTF-8')
+            if (proc.waitFor() == 0) {
+                return py
+            }
+        } catch (IOException notThere) {
+        }
+    }
+    throw new GradleException('gauntlet: the risk gates run gauntlet/tools/risk_map.py, which needs Python 3.8 or ' +
+            'newer on PATH (python3).')
+}.memoize()
+// what the map looks at: the change since the merge base of baseRef (the scope of every gate), or all the code
+def mapArgs = { -> (scope == 'all' ? ['--all'] : ['--base', mergeBase()]) + (moduleName ? ['--module', moduleName] : []) }
+// risk_map.py writes under build/ of the build only, literally (gauntlet/risks.md, "Ограничения"): with another
+// layout.buildDirectory the tasks that run it stop the build before any task runs - Gradle would not show the message
+// of an exception in their onlyIf
+def riskMapTasks = ['riskTest', 'riskAcceptanceTest', 'riskCensus', 'riskProbeClasses', 'riskProbes']
+gradle.taskGraph.whenReady { graph ->
+    if (!graph.allTasks.any { it.project == project && it.name in riskMapTasks }) {
+        return
+    }
+    def dir = layout.buildDirectory.get().asFile.toPath().toAbsolutePath().normalize()
+    if (dir != projectDir.toPath().resolve('build').toAbsolutePath().normalize()) {
+        throw new GradleException("gauntlet: the risk gates write under build/ of the build, and its " +
+                "layout.buildDirectory is ${dir}: gauntlet/tools/risk_map.py writes nowhere else (gauntlet/risks.md, " +
+                "\"Ограничения\").")
+    }
+}
+// The map of this build, once: riskTest and riskAcceptanceTest run only when it has a trigger; riskProbes reads its
+// "probe" part - the scope, the owner's settings of gauntlet/config/risks.properties, the application
+def riskMapFile = new File(riskDir, 'risk-map.json')
+def riskMap = { ->
+    def cmd = [python(), '-I', '-B', riskMapScript.absolutePath, *mapArgs(), '--out', riskMapFile.absolutePath]
+    def proc = new ProcessBuilder(cmd).directory(projectDir).redirectErrorStream(true).start()
+    proc.outputStream.close()
+    def text = proc.inputStream.getText('UTF-8')
+    if (proc.waitFor() != 0) {
+        throw new GradleException("gauntlet: gauntlet/tools/risk_map.py failed:\n${text.trim()}")
+    }
+    return new JsonSlurper().parse(riskMapFile)
+}.memoize()
+def riskTriggers = { -> (riskMap().triggers as List).size() }
+// the tasks the kit skipped itself in this build: riskCensus accepts no other skip
+def kitSkipped = [] as Set
+def skipBecause = { Task task, String reason ->
+    kitSkipped << task.name
+    skippedByTheKit(task, reason)
+}
+// What a task left on disk is this build's only when the task ran in it, or found its outputs UP-TO-DATE or FROM-CACHE
+// on these very inputs. Skipped (by the kit, by the build) or NO-SOURCE, the records, the execution data and the report
+// on disk are an earlier run's: a deleted scenario or test class would still close its lines with them.
+def ranInThisBuild = { Task task ->
+    task.state.executed && (!task.state.skipped || task.state.skipMessage in ['UP-TO-DATE', 'FROM-CACHE'])
+}
+
+// javac of the gate JDK, with its arguments in a file: the test runtime classpath of a Spring Boot project outgrows
+// the command line of Windows
+def javac = { String what, Collection<File> classpath, File out, Collection<File> sources, List<String> options ->
+    def bin = new File(new File(gateJavaBin()).parentFile, isWindows ? 'javac.exe' : 'javac')
+    if (!bin.isFile()) {
+        throw new GradleException("gauntlet: ${what} compiles kit sources with javac, and the gate JVM has none " +
+                "(${bin}): point the gate at a JDK, not a JRE.")
+    }
+    out.deleteDir()
+    out.mkdirs()
+    def quote = { String arg -> '"' + arg.replace('\\', '/').replace('"', '\\"') + '"' }
+    def argFile = new File(out.parentFile, "${out.name}.javac-args")
+    def arguments = [*options, '-encoding', 'UTF-8', '-nowarn', '-cp', classpath*.absolutePath.join(File.pathSeparator),
+                     '-d', out.absolutePath, *sources*.absolutePath]
+    argFile.setText(arguments.collect { quote(it as String) }.join('\n') + '\n', 'UTF-8')
+    def proc = new ProcessBuilder([bin.absolutePath, "@${argFile.absolutePath}".toString()])
+            .directory(projectDir).redirectErrorStream(true).start()
+    proc.outputStream.close()
+    def text = proc.inputStream.getText('UTF-8')
+    if (proc.waitFor() != 0) {
+        throw new GradleException("gauntlet: ${what} did not compile against the project's classpath:\n${text.trim()}")
+    }
+}
+
+// The listener (gauntlet/risk/GauntletRiskListener.java) is compiled against the project's own JUnit Platform and
+// put on the classpath of riskTest and riskAcceptanceTest only; the launcher finds it through ServiceLoader.
+tasks.register('riskListener') {
+    group = 'gauntlet'
+    description = 'Compiles the JUnit Platform listener that records the risk-* tests of riskTest and riskAcceptanceTest.'
+    def testRuntime = configurations.testRuntimeClasspath
+    inputs.file(listenerSource).withPropertyName('listenerSource').withPathSensitivity(PathSensitivity.NONE)
+    inputs.files(testRuntime).withPropertyName('testRuntimeClasspath').withNormalizer(ClasspathNormalizer)
+    outputs.dir(listenerDir).withPropertyName('listener')
+    doLast {
+        def classpath = testRuntime.files
+        if (!classpath.any { it.name.startsWith('junit-platform-launcher-') }) {
+            throw new GradleException("gauntlet: riskTest records the risk-* tests with a JUnit Platform listener, " +
+                    "which needs junit-platform-launcher on the test runtime classpath: add testRuntimeOnly " +
+                    "'org.junit.platform:junit-platform-launcher' to the dependencies (Gradle 9 requires it anyway).")
+        }
+        javac("riskListener (the kit's listener)", classpath, listenerDir, [listenerSource], ['--release', '17'])
+        def service = new File(listenerDir, listenerService)
+        service.parentFile.mkdirs()
+        service.setText('gauntlet.risk.GauntletRiskListener\n', 'UTF-8')
+    }
+}
+
+// What a risk-* test run needs: the listener and where it writes, fresh records and execution data on every run, and
+// no failure when the tags select nothing (Gradle 9 fails a test task that discovers no test).
+def riskRun = { Test task ->
+    def records = riskRecords(task.name)
+    task.dependsOn 'gauntletScope', 'riskListener'
+    task.classpath = task.classpath + files(listenerDir)
+    task.systemProperty 'gauntlet.risk.results', records.absolutePath
+    task.outputs.dir(records).withPropertyName('riskRecords')
+    task.testLogging { events 'failed'; exceptionFormat = 'full' }
+    if (task.hasProperty('failOnNoDiscoveredTests')) {
+        task.failOnNoDiscoveredTests = false
+    }
+    task.doFirst {
+        records.deleteDir()
+        records.mkdirs()
+        def jacoco = task.extensions.getByType(JacocoTaskExtension)
+        jacoco.enabled = true
+        jacoco.destinationFile?.delete()
+    }
+}
+
+tasks.register('riskTest', Test) {
+    group = 'gauntlet'
+    description = 'Runs the tests tagged risk-* (gauntlet/risks.md) with JaCoCo and records their tags and outcome.'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform { includeTags(*riskTags) }
+    declareInputs(it, testInputs, 'testInputs')
+    declareEnvInputs(it, testEnvKeys, 'testEnv')
+    riskRun(it)
+    onlyIf { task -> riskTriggers() > 0 || skipBecause(task, 'the risk map of the change is empty') }
+    mustRunAfter 'test', 'archTest'
+}
+
+tasks.register('riskAcceptanceTest', Test) {
+    group = 'gauntlet'
+    description = 'Runs the Gherkin scenarios tagged @risk-* with JaCoCo and records their tags and outcome.'
+    configureCucumber(it, featuresDir)
+    useJUnitPlatform { includeTags(*riskTags) }      // the engine stays cucumber: one framework, its options grow
+    inputs.dir(featuresDir).optional().withPathSensitivity(PathSensitivity.RELATIVE)
+    declareInputs(it, acceptanceInputs, 'acceptanceInputs')
+    declareEnvInputs(it, acceptanceEnvKeys, 'acceptanceEnv')
+    riskRun(it)
+    onlyIf { task -> hasFeatures(featuresDir) || skipBecause(task, 'no feature file') }
+    onlyIf { task -> riskTriggers() > 0 || skipBecause(task, 'the risk map of the change is empty') }
+    mustRunAfter 'acceptanceTest', 'riskTest'
+    doFirst { Test task ->
+        // as acceptanceTest: every fork runs every scenario, and the steps execute
+        task.maxParallelForks = 1
+        task.jvmArgumentProviders.add({ cucumberRun.collect { key, value -> "-D${key}=${value}".toString() } }
+                as CommandLineArgumentProvider)
+    }
+}
+
+// the execution data of the risk-* test tasks that ran in this build (ranInThisBuild), none of an earlier run's
+def riskExecutionData = { ->
+    riskTestTasks.collect { tasks.getByName(it) }.findAll { ranInThisBuild(it) }
+            .collect { it.extensions.getByType(JacocoTaskExtension).destinationFile }
+}
+tasks.register('riskCoverage', JacocoReport) {
+    group = 'gauntlet'
+    description = 'JaCoCo XML of the risk-* tests alone: the lines riskCensus finds executed.'
+    dependsOn riskTestTasks
+    executionData.setFrom(files({ riskExecutionData().findAll { it != null && it.isFile() } }))
+    classDirectories.setFrom(sourceSets.main.output.classesDirs)
+    sourceDirectories.setFrom(sourceSets.main.java.srcDirs)
+    reports {
+        xml.required = true
+        html.required = false
+        csv.required = false
+        xml.outputLocation = new File(riskDir, 'coverage.xml')
+    }
+    // replaces JacocoReport's own condition, which skips without the kit's reason
+    setOnlyIf { task -> !task.executionData.files.isEmpty() || skipBecause(task, 'no risk-* test ran') }
+}
+
+tasks.register('riskCensus', Exec) {
+    group = 'gauntlet'
+    description = 'Fails when a trigger of the risk map (gauntlet/risks.md) has no passing tagged test that executes ' +
+            'it and no waiver.'
+    dependsOn 'gauntletScope', 'riskCoverage'
+    workingDir projectDir
+    doFirst {
+        executable python()
+        args '-I', '-B', riskMapScript.absolutePath, '--census', *mapArgs(),
+                '--out', new File(riskDir, 'risk-map.json').absolutePath,
+                '--report', new File(riskDir, 'risk-census.md').absolutePath,
+                '--waivers', file(setting('risk.waivers', 'risk-waivers.txt')).absolutePath
+        // The records and the JaCoCo report on disk are this build's only when their task ran in it (ranInThisBuild);
+        // left out with -x, skipped or NO-SOURCE, they are an earlier run's. NO-SOURCE - no test class to run - is no
+        // result of that task, and the census goes on to the scenarios and the waivers.
+        riskTestTasks.each { name ->
+            def task = tasks.getByName(name)
+            if (!gradle.taskGraph.hasTask(task)) {
+                throw new GradleException("gauntlet: riskCensus judges the risk-* tests of this build, and ${task.path} " +
+                        "is not part of it (left out with -x, or by the build itself): run them together.")
+            }
+            if (ranInThisBuild(task)) {
+                args '--results', riskRecords(name).absolutePath
+            } else if (!(name in kitSkipped) && !task.state.noSource) {
+                throw new GradleException("gauntlet: ${task.path} did not run (${task.state.skipMessage}) - the build " +
+                        "skipped it (enabled = false, an onlyIf of its own), so which risk-* tests pass is unknown. " +
+                        "Remove that setting.")
+            }
+        }
+        if (ranInThisBuild(tasks.getByName('riskCoverage'))) {
+            args '--coverage', new File(riskDir, 'coverage.xml').absolutePath
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------ riskProbes (gauntlet/risks.md, "Пробы")
+
+// The probe engine (gauntlet/risk/probe/*.java) and a test the kit generates into the application's package - so that
+// @SpringBootTest finds the application - are compiled against the project's test runtime classpath and run on the
+// gate JVM: boundary inputs into the endpoints of the risk map's scope through MockMvc, and the error handler probe.
+// The scope, the budget and the owner's exclusions come from the "probe" part of the risk map.
+def probeDir = new File(riskDir, 'probe')
+def probeEngine = new File(probeDir, 'engine')
+def probeTest = new File(probeDir, 'test')
+def probeSource = new File(probeDir, 'src')
+def probeReport = new File(probeDir, 'report')
+def probeTestName = 'GauntletRiskProbesTest'
+def probeEngineSources = gauntletFile('risk/probe')
+
+// why riskProbes has nothing to do in this build, or null
+def probeSkip = { ->
+    def probe = riskMap().probe
+    if (probe.off) {
+        return "risk.probes=off in gauntlet/config/risks.properties - ${probe.off}".toString()
+    }
+    if (!probe.application) {
+        return 'no @SpringBootApplication class in src/main/java'
+    }
+    if (!(probe.scope as List)) {
+        return 'the change touches no controller method and no request body type'
+    }
+    if (!configurations.testRuntimeClasspath.files.any { it.name.startsWith('spring-webmvc-') }) {
+        return 'no Spring MVC (spring-webmvc) on the test runtime classpath'
+    }
+    return null
+}.memoize()
+
+// Skipped by the kit, riskProbes leaves no earlier report behind: risk_map.py --baseline would read the debt of another
+// HEAD. Over all the code the debt of this HEAD is empty and carries the reason.
+def probeSkipped = { Task task, String reason ->
+    probeReport.deleteDir()
+    def map = riskMap()
+    if (map.scope == 'all') {
+        probeReport.mkdirs()
+        new File(probeReport, 'risk-debt.txt').setText("# riskProbes scope=all head=${map.head} module=${map.module}\n" +
+                "# riskProbes skipped - ${reason}\n", 'UTF-8')
+    }
+    return skipBecause(task, reason)
+}
+
+// risk.probe.base is a class of the tests the probe test extends, or a test annotation it carries in place of its own
+// @SpringBootTest. Which one, the class file says - the flag ACC_ANNOTATION and the annotations the type carries
+// itself - as the JVM finds it on the test runtime classpath, in a directory or a jar: the Gradle daemon loads no
+// class of the project.
+def classFileBytes = { Collection<File> classpath, String name ->
+    def parts = name.split('\\.') as List
+    // Outer.Inner is the file Outer$Inner.class
+    def candidates = (parts.size()..1).collect { int outer ->
+        parts.subList(0, outer).join('/') + parts.subList(outer, parts.size()).collect { '$' + it }.join('') + '.class'
+    }
+    for (File entry : classpath) {
+        if (entry.isDirectory()) {
+            def file = candidates.collect { new File(entry, it) }.find { it.isFile() }
+            if (file != null) {
+                return file.bytes
+            }
+        } else if (entry.isFile() && entry.name.endsWith('.jar')) {
+            def jar = new java.util.zip.ZipFile(entry)
+            try {
+                def found = candidates.collect { jar.getEntry(it) }.find { it != null }
+                if (found != null) {
+                    return jar.getInputStream(found).bytes
+                }
+            } finally {
+                jar.close()
+            }
+        }
+    }
+    return null
+}
+// element values of an annotation in a class file (JVMS 4.7.16.1): skipped, only the types of the annotations count
+def skipElementValue
+def skipElementPairs = { DataInputStream data ->
+    data.readUnsignedShort().times {
+        data.skipBytes(2)
+        skipElementValue(data)
+    }
+}
+skipElementValue = { DataInputStream data ->
+    switch (String.valueOf((char) data.readUnsignedByte())) {
+        case 'e': data.skipBytes(4); break
+        case '@': data.skipBytes(2); skipElementPairs(data); break
+        case '[': data.readUnsignedShort().times { skipElementValue(data) }; break
+        default: data.skipBytes(2)
+    }
+}
+def skipAttributes = { DataInputStream data ->
+    data.readUnsignedShort().times {
+        data.skipBytes(2)
+        data.skipBytes(data.readInt())
+    }
+}
+// the access flags of the type and the descriptors of the annotations it carries itself (RuntimeVisibleAnnotations)
+def readClassFile = { byte[] bytes, String name ->
+    def data = new DataInputStream(new ByteArrayInputStream(bytes))
+    if (Integer.toUnsignedLong(data.readInt()) != 0xCAFEBABEL) {
+        throw new GradleException("gauntlet: ${name} on the test runtime classpath is no class file.")
+    }
+    data.skipBytes(4)
+    def utf8 = [:]
+    def count = data.readUnsignedShort()
+    for (int index = 1; index < count; index++) {
+        int tag = data.readUnsignedByte()
+        switch (tag) {
+            case 1: utf8[index] = data.readUTF(); break
+            case [7, 8, 16, 19, 20]: data.skipBytes(2); break
+            case 15: data.skipBytes(3); break
+            case [3, 4, 9, 10, 11, 12, 17, 18]: data.skipBytes(4); break
+            case [5, 6]: data.skipBytes(8); index++; break
+            default: throw new GradleException("gauntlet: ${name}: constant pool tag ${tag} of a newer class file " +
+                    "format than the kit reads.")
+        }
+    }
+    int access = data.readUnsignedShort()
+    data.skipBytes(4)
+    data.skipBytes(2 * data.readUnsignedShort())
+    2.times {
+        data.readUnsignedShort().times {
+            data.skipBytes(6)
+            skipAttributes(data)
+        }
+    }
+    def annotations = []
+    data.readUnsignedShort().times {
+        def attribute = utf8[data.readUnsignedShort()]
+        int length = data.readInt()
+        if (attribute != 'RuntimeVisibleAnnotations') {
+            data.skipBytes(length)
+            return
+        }
+        data.readUnsignedShort().times {
+            annotations << utf8[data.readUnsignedShort()]
+            skipElementPairs(data)
+        }
+    }
+    return [annotation: (access & 0x2000) != 0, annotations: annotations]
+}
+def probeBaseDeclaration = { Collection<File> classpath, String base ->
+    if (!base) {
+        return ['@org.springframework.boot.test.context.SpringBootTest', "class ${probeTestName} {"]
+    }
+    def bytes = classFileBytes(classpath, base)
+    if (bytes == null) {
+        throw new GradleException("gauntlet: risk.probe.base=${base} of gauntlet/config/risks.properties: no such " +
+                "class or annotation on the test runtime classpath.")
+    }
+    def type = readClassFile(bytes, base)
+    if (!type.annotation) {
+        return ["class ${probeTestName} extends ${base} {"]
+    }
+    // the annotation's own @SpringBootTest, with its attributes, starts the context: a second one would hide them
+    if (!('Lorg/springframework/boot/test/context/SpringBootTest;' in type.annotations)) {
+        throw new GradleException("gauntlet: risk.probe.base=${base} of gauntlet/config/risks.properties is an " +
+                "annotation without @SpringBootTest among its own annotations. The probe test carries the annotation " +
+                "in place of its own @SpringBootTest: name an annotation that carries @SpringBootTest itself, or a " +
+                "base test class (gauntlet/risks.md, \"Пробы\").")
+    }
+    return ["@${base}", "class ${probeTestName} {"]
+}
+
+def probeTestSource = { String pkg, List declaration, String fixtures ->
+    def lines = pkg ? ["package ${pkg};", ''] : []
+    lines << '/** Generated by the kit for riskProbes (gauntlet/risks.md): not a part of the project. */'
+    lines.addAll(declaration)
+    lines << '    @org.springframework.beans.factory.annotation.Autowired'
+    lines << '    private org.springframework.web.context.WebApplicationContext gauntletRiskProbeContext;'
+    lines << ''
+    lines << '    @org.junit.jupiter.api.Test'
+    lines << '    void riskProbes() throws Exception {'
+    lines << "        gauntlet.risk.probe.RiskProbes.run(gauntletRiskProbeContext, \"${fixtures}\");"
+    lines << '    }'
+    lines << '}'
+    return lines.join('\n') + '\n'
+}
+
+tasks.register('riskProbeClasses') {
+    group = 'gauntlet'
+    description = 'Generates the probe test of riskProbes and compiles it with the probe engine against the tests.'
+    dependsOn 'gauntletScope', 'testClasses'
+    onlyIf { probeSkip() == null }
+    doLast {
+        def probe = riskMap().probe
+        def classpath = sourceSets.test.runtimeClasspath.files.findAll { it.exists() }
+        def names = classpath*.name
+        if (!names.any { it.startsWith('spring-test-') } || !names.any { it.startsWith('spring-boot-test-') }) {
+            throw new GradleException("gauntlet: riskProbes runs a @SpringBootTest, which needs spring-test and " +
+                    "spring-boot-test on the test runtime classpath: add testImplementation " +
+                    "'org.springframework.boot:spring-boot-starter-test'.")
+        }
+        def fixtures = sourceSets.test.output.classesDirs.files.findAll { it.isDirectory() }.collectMany { dir ->
+            fileTree(dir).matching { include '**/RiskProbeFixtures.class' }.files.collect { found ->
+                dir.toPath().relativize(found.toPath()).toString().replace(File.separatorChar, '.' as char) - ~/\.class$/
+            }
+        }.sort()
+        if (fixtures.size() > 1) {
+            throw new GradleException("gauntlet: riskProbes takes one RiskProbeFixtures class of the tests, and there " +
+                    "are ${fixtures.size()}: ${fixtures.join(', ')}.")
+        }
+        def pkg = (probe.package ?: '') as String
+        def source = new File(probeSource, (pkg ? pkg.replace('.', '/') + '/' : '') + "${probeTestName}.java")
+        probeSource.deleteDir()
+        source.parentFile.mkdirs()
+        def declaration = probeBaseDeclaration(classpath, probe.base as String)
+        source.setText(probeTestSource(pkg, declaration, fixtures ? fixtures[0] : ''), 'UTF-8')
+        def engineSources = probeEngineSources.listFiles().findAll { it.name.endsWith('.java') }.sort()
+        javac('riskProbes (the probe engine)', classpath, probeEngine, engineSources, [])
+        javac('riskProbes (the generated probe test)', classpath + [probeEngine], probeTest, [source], [])
+    }
+}
+
+tasks.register('riskProbes', Test) {
+    group = 'gauntlet'
+    description = 'Boundary inputs into the endpoints of the change and the error handler probe (gauntlet/risks.md).'
+    dependsOn 'riskProbeClasses'
+    testClassesDirs = files(probeTest)
+    classpath = sourceSets.test.runtimeClasspath + files(probeEngine, probeTest)
+    useJUnitPlatform()
+    systemProperty 'gauntlet.risk.map', riskMapFile.absolutePath
+    systemProperty 'gauntlet.risk.probe.report', probeReport.absolutePath
+    testLogging { events 'failed'; exceptionFormat = 'full' }
+    outputs.upToDateWhen { false }
+    extensions.getByType(JacocoTaskExtension).enabled = false
+    onlyIf { task -> probeSkip() == null || probeSkipped(task, probeSkip()) }
+    mustRunAfter 'test', 'archTest', 'acceptanceTest', 'riskCensus'
+    doFirst { probeReport.deleteDir() }
+    // the probe's own lines, red or green, after its test; without them the test failed before the probe ran
+    afterSuite { TestDescriptor suite, TestResult result ->
+        if (suite.parent != null) {
+            return
+        }
+        def lines = new File(probeReport, 'probes.txt')
+        if (lines.isFile()) {
+            lines.eachLine('UTF-8') { logger.lifecycle(it) }
+        } else {
+            logger.lifecycle('riskProbes: the probe test failed before the probe - see the failure above. Tests that ' +
+                    'start with a profile, a database or Testcontainers name their Spring Boot base test class or test ' +
+                    'annotation in risk.probe.base of gauntlet/config/risks.properties (gauntlet/risks.md, "Пробы").')
+        }
+    }
+}

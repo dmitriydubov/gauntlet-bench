@@ -19,7 +19,7 @@
     <!-- ===== design (SOLID smells) ===== -->
     <!-- Single responsibility: too much state and behaviour in one class (WMC >= 47, ATFD > 5, TCC < 1/3). -->
     <rule ref="category/java/design.xml/GodClass"/>
-    <!-- Getters, setters, equals/hashCode/toString and overridden methods are not counted. -->
+    <!-- Only get*/set*/is* methods with at most one statement in their body are excluded; equals/hashCode/toString and overrides count. -->
     <rule ref="category/java/design.xml/TooManyMethods">
         <properties>
             <property name="maxmethods" value="12"/>

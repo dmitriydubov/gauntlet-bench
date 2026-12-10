@@ -20,7 +20,8 @@
  *
  *  Tasks (group "gauntlet"):
  *      gauntletFast     integrity -> checkstyle -> PMD (anti-patterns) -> unit tests -> architecture ->
- *                       test census -> acceptance (Cucumber) -> CRAP -> DRY
+ *                       test census -> acceptance (Cucumber) -> CRAP -> DRY -> risk census -> risk probes
+ *                       (gauntlet/risks.md)
  *      mutationGate     PIT on the classes in scope, no surviving mutants (+ agent-friendly summary)
  *      gherkinMutation  mutate Examples values one at a time; every mutant must fail a scenario
  *      gauntlet         all of the above
@@ -402,7 +403,7 @@ def g = [
 ]
 project.ext.__gauntlet = g
 
-['scope', 'jvm', 'checks', 'tests', 'metrics', 'pit-impact', 'pit', 'gherkin-env', 'gherkin-tasks', 'lock'].each { String part ->
+['scope', 'jvm', 'checks', 'tests', 'metrics', 'risks', 'pit-impact', 'pit', 'gherkin-env', 'gherkin-tasks', 'lock'].each { String part ->
     apply from: gauntletFile("gradle/${part}.gradle")
 }
 
@@ -416,8 +417,8 @@ project.ext.__gauntlet = null
 // A gate's verdict is its tool's exit code. A build that sets ignoreExitValue on them (tasks.withType(Exec) { ... }
 // before the kit) let every finding pass; judged after the run, where no doFirst can change the setting any more.
 // checkstyleGate and pmdGate ignore the exit value themselves and judge their XML reports.
-['integrityCheck', 'testCensus', 'acceptanceCheck', 'crapGate', 'cpdReport', 'dryGate', 'pitSummary', 'gherkinMutants',
- 'gherkinMutation'].each { name ->
+['integrityCheck', 'testCensus', 'acceptanceCheck', 'crapGate', 'cpdReport', 'dryGate', 'riskCensus', 'pitSummary',
+ 'gherkinMutants', 'gherkinMutation'].each { name ->
     tasks.named(name) { task ->
         task.doLast {
             def exit = task.executionResult.getOrNull()?.exitValue
@@ -439,9 +440,10 @@ tasks.register('gauntletQuick') {
 
 tasks.register('gauntletFast') {
     group = 'gauntlet'
-    description = 'Integrity, checkstyle, PMD, unit, architecture and acceptance tests, the test census, CRAP, DRY.'
+    description = 'Integrity, checkstyle, PMD, unit, architecture and acceptance tests, the test census, CRAP, DRY, ' +
+            'the risk census and the risk probes.'
     dependsOn 'gauntletScope', 'integrityCheck', 'checkstyleGate', 'pmdGate', 'test', 'archTest', 'testCensus',
-            'acceptanceTest', 'acceptanceCheck', 'crapGate', 'dryGate'
+            'acceptanceTest', 'acceptanceCheck', 'crapGate', 'dryGate', 'riskCensus', 'riskProbes'
 }
 
 tasks.register('gauntlet') {
@@ -461,7 +463,7 @@ tasks.register('gauntlet') {
 // afterEvaluate runs after all of them), over a launcher the project pinned there.
 def gateTasks = ['checkstyleGate', 'pmdGate', 'cpdReport', 'acceptanceTest', 'archTest', 'gherkinMutantsRun',
                  'integrityCheck', 'testCensus', 'acceptanceCheck', 'crapGate', 'dryGate', 'pitSummary', 'gherkinMutants',
-                 'gherkinMutation']
+                 'gherkinMutation', 'riskTest', 'riskAcceptanceTest', 'riskProbes']
 def gateJvmOfTasks = { ->
     gateTasks.each { tasks.named(it) { gateJvmOf(it) } }
     plugins.withId('info.solidsoft.pitest') {
@@ -490,6 +492,7 @@ gradle.projectsEvaluated {
 // that runs any of them discards its cache entry instead of failing; the project's own builds keep the cache.
 def notCacheable = { Task task -> task.notCompatibleWithConfigurationCache('gauntlet tasks read the project at execution time') }
 ['gauntletInfo', 'gauntletScope', 'integrityCheck', 'checkstyleGate', 'pmdGate', 'archTest', 'testCensus', 'acceptanceTest',
- 'acceptanceCheck', 'crapGate', 'cpdReport', 'dryGate', 'pitSummary', 'mutationGate', 'gherkinMutants',
- 'gherkinMutantsRun', 'gherkinMutation', 'gauntletQuick', 'gauntletFast', 'gauntlet'].each { tasks.named(it, notCacheable) }
+ 'acceptanceCheck', 'crapGate', 'cpdReport', 'dryGate', 'riskListener', 'riskTest', 'riskAcceptanceTest', 'riskCoverage',
+ 'riskCensus', 'riskProbeClasses', 'riskProbes', 'pitSummary', 'mutationGate', 'gherkinMutants', 'gherkinMutantsRun',
+ 'gherkinMutation', 'gauntletQuick', 'gauntletFast', 'gauntlet'].each { tasks.named(it, notCacheable) }
 plugins.withId('info.solidsoft.pitest') { tasks.named('pitest', notCacheable) }

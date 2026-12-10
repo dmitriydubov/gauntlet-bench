@@ -33,6 +33,7 @@ def gitMissing = g.gitMissing
 def mergeBase = g.mergeBase
 def scopeProblem = g.scopeProblem
 def changedFiles = g.changedFiles
+def gitPaths = g.gitPaths
 def scanTargets = g.scanTargets
 def compileEncoding = g.compileEncoding
 def sourceEncoding = g.sourceEncoding
@@ -107,8 +108,13 @@ tasks.register('gauntletScope') {
                     "changed sources declare are unknown. Declare the real source encoding where javac takes it from: " +
                     "JavaCompile options.encoding (or -encoding in options.compilerArgs).")
         }
+        def fullDiffEmpty = scope != 'all' && changedFiles().isEmpty() &&
+                (gitPaths(['diff', '-z', '--relative', '--name-only', '--no-renames', mergeBase()]) ?: []).isEmpty()
         logger.lifecycle('gauntlet scope: ' + (scope == 'all' ? 'whole codebase' :
-                "changed vs ${baseRef} (merge-base ${mergeBase().take(10)}): ${changedFiles().size()} file(s)"))
+                fullDiffEmpty ?
+                        "empty - nothing changed vs ${baseRef} (merge-base ${mergeBase().take(10)}); " +
+                                'Checkstyle, PMD, PIT and Gherkin mutation will not run; the scope does not limit unit tests and acceptance' :
+                        "changed vs ${baseRef} (merge-base ${mergeBase().take(10)}): ${changedFiles().size()} file(s)"))
     }
 }
 

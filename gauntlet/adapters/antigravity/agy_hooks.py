@@ -244,7 +244,7 @@ def parse_tool_call(event):
 
 # ----------------------------------------------------------------------------- PreToolUse -> guard.py
 
-def load_guard(role):
+def load_guard(role, main_call=False, daily=False):
     saved = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     try:
@@ -253,14 +253,16 @@ def load_guard(role):
         spec.loader.exec_module(guard)
     finally:
         sys.dont_write_bytecode = saved
-    if role == "shared":
-        # agy does not say in a hook which agent made the call (google-antigravity/antigravity-cli#922, #1527), and
-        # the workspace hooks run for subagents too. Until the spec is frozen, the specifier must be able to write it:
-        # here the feature files are left to the roles' own hooks; once frozen they are closed for everyone.
+    if not daily and role == "shared" and not main_call:
+        # Workspace hooks run for subagents too, without naming the subagent role (#922, #1527), while main calls in
+        # agy >= 1.5.22 carry conversationId == rootConversationId (main_call=True -> guard keeps features_dirs and
+        # refuses the main agent before freeze). For subagent calls (conversationId != rootConversationId) or older agy
+        # without rootConversationId, feature files before freeze are left to the roles' own hooks; once frozen they
+        # are closed for everyone.
         kit_init = guard.Context.__init__
 
-        def init(self, project):
-            kit_init(self, project)
+        def init(self, project, profile="full"):
+            kit_init(self, project, profile=profile)
             if not self.frozen:
                 self.features_dirs = ()
 
@@ -452,6 +454,8 @@ def pre_tool(event, project, role):
         return {"decision": "deny", "reason": f"[gauntlet agy] {err}"}
     if os.environ.get("GAUNTLET_GUARD", "").lower() == "off":
         return {"decision": "allow"}
+    mode, _ = agy_mode()
+    daily = mode == "daily"
     kind = TOOL_TABLE.get(name)
     if kind is None:
         return {
@@ -465,6 +469,14 @@ def pre_tool(event, project, role):
     if kind == "read":
         return {"decision": "allow"}
     if kind == "send_message":
+        if daily:
+            return {
+                "decision": "deny",
+                "reason": (
+                    "[gauntlet agy] send_message отключён в режиме daily: сабагенты используются только при "
+                    "GAUNTLET_MODE=refactor"
+                ),
+            }
         conv_id = str(event.get("conversationId") or "").strip()
         root_id = str(event.get("rootConversationId") or "").strip()
         recipient = str(args.get("Recipient") or args.get("recipient") or "").strip()
@@ -479,6 +491,14 @@ def pre_tool(event, project, role):
             ),
         }
     if kind == "manage_subagents":
+        if daily:
+            return {
+                "decision": "deny",
+                "reason": (
+                    "[gauntlet agy] manage_subagents отключён в режиме daily: сабагенты используются только при "
+                    "GAUNTLET_MODE=refactor"
+                ),
+            }
         action = str(args.get("Action") or args.get("action") or "").strip().lower()
         allowed_keys = {"action", "conversationids", "conversation_ids", "conversationid", "conversation_id"}
         extra_keys = sorted(k for k, v in args.items() if str(k).lower() not in allowed_keys and v is not None)
@@ -501,6 +521,14 @@ def pre_tool(event, project, role):
             ),
         }
     if kind == "invoke_subagent":
+        if daily:
+            return {
+                "decision": "deny",
+                "reason": (
+                    "[gauntlet agy] сабагенты отключены в режиме daily (решение 12.5): работай напрямую в основной "
+                    "сессии; роли .agents/ используются только при GAUNTLET_MODE=refactor"
+                ),
+            }
         if role in ("specifier", "hardener", "reviewer"):
             return {"decision": "deny", "reason": f"[gauntlet agy] сабагенту роли {role} запрещено вызывать сабагентов"}
         model_vals = [args[k] for k in ("Model", "model") if k in args]
@@ -539,19 +567,24 @@ def pre_tool(event, project, role):
     if kind == "deny_policy":
         return {"decision": "deny", "reason": f"[gauntlet agy] tool {name!r} is disabled in gauntlet sessions"}
     session_id = event.get("conversationId") or "agy"
-    agent_fields = {"agent_type": role} if role in ("specifier", "hardener", "reviewer") else {}
-    guard = load_guard(role)
+    agent_fields = {} if daily else ({"agent_type": role} if role in ("specifier", "hardener", "reviewer") else {})
+    profile_fields = {"profile": "daily"} if daily else {}
+    raw_conv, raw_root = event.get("conversationId"), event.get("rootConversationId")
+    conv_id = raw_conv.strip() if isinstance(raw_conv, str) else ""
+    root_id = raw_root.strip() if isinstance(raw_root, str) else ""
+    main_call = bool(conv_id and root_id and conv_id == root_id)
+    guard = load_guard(role, main_call=main_call, daily=daily)
     if kind == "bash":
         cmd = args.get("CommandLine") if "CommandLine" in args else args.get("command")
         if not isinstance(cmd, str):
             return {"decision": "deny", "reason": f"[gauntlet agy] {name} has no string CommandLine"}
         cwd = plain_path(args.get("Cwd") or args.get("cwd") or event.get("cwd") or project)
         kit_ev = dict({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": cmd},
-                       "cwd": cwd, "session_id": session_id}, **agent_fields)
+                       "cwd": cwd, "session_id": session_id, "vendor": "agy"}, **agent_fields, **profile_fields)
         reason = ask_guard(guard, kit_ev, project)
         if reason:
             return {"decision": "deny", "reason": reason}
-        bypass_reason = check_bypass_sandbox(args, role, event)
+        bypass_reason = check_bypass_sandbox(args, "" if daily else role, event)
         if bypass_reason:
             return {"decision": "deny", "reason": bypass_reason}
         fg_reason = check_foreground_gate(cmd, args)
@@ -562,7 +595,7 @@ def pre_tool(event, project, role):
     cwd = plain_path(event.get("cwd") or project)
     for path in paths:
         kit_ev = dict({"hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": path},
-                       "cwd": cwd, "session_id": session_id}, **agent_fields)
+                       "cwd": cwd, "session_id": session_id}, **agent_fields, **profile_fields)
         reason = ask_guard(guard, kit_ev, project)
         if reason:
             return {"decision": "deny", "reason": reason}
@@ -576,6 +609,10 @@ def stop(event, project, args):
     if "--agent" in args:
         at = args.index("--agent")
         args = args[:at] + args[at + 2:]
+    mode, _ = agy_mode()
+    daily = mode == "daily"
+    if daily and agent:
+        return {}
     exec_num = event.get("executionNum")
     cont = bool(
         event.get("continuationActive")
@@ -583,7 +620,9 @@ def stop(event, project, args):
         or (isinstance(exec_num, int) and not isinstance(exec_num, bool) and exec_num > 0)
     )
     kit_event = {"hook_event_name": "Stop", "session_id": event.get("conversationId") or "agy", "cwd": project,
-                 "stop_hook_active": cont}
+                 "stop_hook_active": cont, "vendor": "agy"}
+    if daily:
+        kit_event["profile"] = "daily"
     if agent:
         # A role's own Stop hook (the hardener's mutationGate) is the kit's SubagentStop, with its own agent_id so
         # it never shares stop_gate.py's attempt counter or last-stop mark with the workspace Stop hook.
@@ -624,13 +663,38 @@ def keep(project, name, text):
 
 # ----------------------------------------------------------------------------- SessionStart -> session_start.sh
 
+def agy_mode():
+    """Return ('daily', None) when GAUNTLET_MODE is unset or exactly 'daily'; ('refactor', None) for 'refactor';
+    ('refactor', warning) for any other value (5.2.0, contract items 1 and 13.2)."""
+    if "GAUNTLET_MODE" not in os.environ:
+        return "daily", None
+    raw = os.environ["GAUNTLET_MODE"]
+    if raw == "daily":
+        return "daily", None
+    if raw == "refactor":
+        return "refactor", None
+    shown = re.sub(r"[\x00-\x1f]", "", raw)
+    return "refactor", f"WARNING: GAUNTLET_MODE='{shown}' is neither daily nor refactor, the checks stay on"
+
+
+def agy_status_line(mode, warning=None):
+    if mode == "daily":
+        guard_word = "off" if os.environ.get("GAUNTLET_GUARD", "").strip().lower() == "off" else "daily"
+        return f"[gauntlet] daily - rules: gauntlet/RULES.md; gate: gauntletFast; guard: {guard_word}; stop: gauntletFast"
+    line = "[gauntlet] refactor - process: gauntlet/PROCESS.md and gauntlet/adapters/antigravity/refactor.md; hooks: full"
+    return f"{line}; {warning}" if warning else line
+
+
 def session_start(event, project):
     kit_event = {"hook_event_name": "SessionStart", "session_id": event.get("conversationId") or "agy",
                  "cwd": project, "source": "startup"}
     env = dict(os.environ, CLAUDE_PROJECT_DIR=project)
-    proc = subprocess.run(["bash", os.path.join(KIT_HOOKS, "session_start.sh")], input=json.dumps(kit_event),
+    proc = subprocess.run(["bash", os.path.join(KIT_HOOKS, "session_start.sh"), "--agy"], input=json.dumps(kit_event),
                           capture_output=True, text=True, env=env, cwd=project, timeout=170)
-    status = (proc.stdout or "").strip() or "[gauntlet] SessionStart printed nothing"
+    status = (proc.stdout or "").strip()
+    if not status:
+        mode, warning = agy_mode()
+        status = f"{agy_status_line(mode, warning)}\n[gauntlet] SessionStart printed nothing"
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     keep(project, STATUS_FILE, f"{status}\nwritten: {stamp}; conversation: {kit_event['session_id']}")
     return {}
@@ -781,11 +845,17 @@ def verify(args):
 # ----------------------------------------------------------------------------- selftest
 
 def selftest(project):
-    """Run in a checkout with the kit installed: what this wrapper relies on in guard.py, and table/role decisions."""
-    saved_env = {k: os.environ.pop(k) for k in ("GAUNTLET_GUARD", "GAUNTLET_STOP_HOOK") if k in os.environ}
+    """Run in a checkout with the kit installed: what this wrapper relies on in guard.py, and daily/refactor hooks."""
+    saved_env = {k: os.environ.pop(k) for k in ("GAUNTLET_GUARD", "GAUNTLET_STOP_HOOK", "GAUNTLET_MODE")
+                 if k in os.environ}
     try:
-        return _run_selftest(project)
+        os.environ["GAUNTLET_MODE"] = "refactor"
+        rc_refactor = _run_selftest(project)
+        os.environ.pop("GAUNTLET_MODE", None)
+        rc_daily = _run_daily_selftest(project)
+        return 0 if (rc_refactor == 0 and rc_daily == 0) else 1
     finally:
+        os.environ.pop("GAUNTLET_MODE", None)
         os.environ.update(saved_env)
 
 
@@ -802,11 +872,13 @@ def _run_selftest(project):
     if not hasattr(ctx, "features_dirs") or not hasattr(type(ctx), "frozen"):
         failures.append("guard.Context has no features_dirs/frozen: the shared role cannot be built")
 
-    def decide(role, name, args, extra_event=None):
+    def decide(role, name, args, extra_event=None, drop_keys=()):
         event = {"hookEventName": "PreToolUse", "conversationId": "selftest", "rootConversationId": "selftest",
                  "cwd": project, "workspacePaths": [project], "toolCall": {"name": name, "args": args, "id": "t"}}
         if extra_event:
             event.update(extra_event)
+        for k in drop_keys:
+            event.pop(k, None)
         return pre_tool(event, project, role)["decision"]
 
     if pre_tool({"hookEventName": "PreToolUse", "cwd": project}, project, "shared")["decision"] != "deny":
@@ -850,7 +922,7 @@ def _run_selftest(project):
         ("shared", "run_command", {"CommandLine": "./gradlew :orders:test", "WaitMsBeforeAsync": 10000, "Cwd": project}, "allow"),
         ("shared", "run_command", {"CommandLine": "./gradlew dependencies", "WaitMsBeforeAsync": 5000, "Cwd": project}, "allow"),
         ("shared", "write_file", {"Path": os.path.join(project, "src/main/java/A.java")}, "allow"),
-        ("shared", "read_file", {"Path": os.path.join(project, "gauntlet/CLAUDE.md")}, "allow"),
+        ("shared", "read_file", {"Path": os.path.join(project, "gauntlet/PROCESS.md")}, "allow"),
         ("shared", "search_web", {"query": "spring"}, "allow"),
         *[("shared", "invoke_subagent", {"TypeName": ag, "Role": "R", "Prompt": "p"}, "allow")
           for ag in sorted(ADAPTER_AGENTS)],
@@ -897,8 +969,22 @@ def _run_selftest(project):
     feature = os.path.join(project, (main_ctx.features_dirs or ("features/",))[0], "x.feature")
     frozen = ctx.frozen if hasattr(type(ctx), "frozen") else None
     cases += [("specifier", "write_file", {"Path": feature}, "deny" if frozen else "allow"),
-              ("shared", "write_file", {"Path": feature}, "deny" if frozen else "allow"),
+              ("shared", "write_file", {"Path": feature}, "deny"),
+              ("shared", "run_command", {"CommandLine": f"cat > {feature}", "Cwd": project}, "deny"),
               ("main", "write_file", {"Path": feature}, "deny")]
+    sub_expected = "deny" if frozen else "allow"
+    for label, ev_extra, dropped in (
+        ("shared(subagent)", {"conversationId": "sub-1", "rootConversationId": "selftest"}, ()),
+        ("shared(no-root)", {"rootConversationId": ""}, ()),
+        ("shared(absent-root)", {}, ("rootConversationId",)),
+    ):
+        for tname, targs in (("write_file", {"Path": feature}),
+                             ("run_command", {"CommandLine": f"cat > {feature}", "Cwd": project})):
+            got = decide("shared", tname, targs, ev_extra, dropped)
+            mark = "ok  " if got == sub_expected else "FAIL"
+            if got != sub_expected:
+                failures.append(f"{label} {tname} {targs}: {got}, expected {sub_expected}")
+            print(f"{mark} {label:9} {tname:22} {json.dumps(targs, ensure_ascii=False)[:90]} -> {got}")
     for role, name, args, expected in cases:
         got = decide(role, name, args)
         mark = "ok  " if got == expected else "FAIL"
@@ -907,6 +993,114 @@ def _run_selftest(project):
         print(f"{mark} {role:9} {name:22} {json.dumps(args, ensure_ascii=False)[:90]} -> {got}")
     print(f"spec frozen: {frozen}")
     print("selftest: " + ("PASSED" if not failures else f"{len(failures)} FAILED\n" + "\n".join(failures)))
+    return 0 if not failures else 1
+
+
+def _run_daily_selftest(project):
+    """Verify daily mode (GAUNTLET_MODE unset / 'daily'): mode/status helpers, daily guard profile,
+    refusal of subagents, external routes, and new .feature files, and no-op role Stop hooks (read-only)."""
+    project = os.path.realpath(project)
+    failures = []
+
+    # 1. Mode & status line checks (unset, daily, refactor, unknown)
+    os.environ.pop("GAUNTLET_MODE", None)
+    if agy_mode() != ("daily", None):
+        failures.append(f"daily agy_mode() unset: {agy_mode()!r}")
+    if "guard: daily; stop: gauntletFast" not in agy_status_line("daily"):
+        failures.append(f"daily status line mismatch: {agy_status_line('daily')!r}")
+    os.environ["GAUNTLET_MODE"] = "daily"
+    if agy_mode() != ("daily", None):
+        failures.append(f"daily agy_mode() daily: {agy_mode()!r}")
+    os.environ["GAUNTLET_MODE"] = "refactor"
+    if agy_mode() != ("refactor", None):
+        failures.append(f"daily agy_mode() refactor: {agy_mode()!r}")
+    os.environ["GAUNTLET_MODE"] = "invalid-mode"
+    bad_mode, bad_warn = agy_mode()
+    if bad_mode != "refactor" or not bad_warn or "WARNING:" not in agy_status_line(bad_mode, bad_warn):
+        failures.append(f"daily agy_mode() invalid: {(bad_mode, bad_warn)!r}")
+    os.environ.pop("GAUNTLET_MODE", None)
+
+    # 2. Daily guard Context contract (no role scopes, features_dirs not in protected)
+    guard_mod = load_guard("shared", daily=True)
+    dctx = guard_mod.Context(project, profile="daily")
+    if dctx.role_scope("hardener") is not None or dctx.role_scope("reviewer") is not None:
+        failures.append("daily Context.role_scope was not None")
+    if any(f.rstrip("/") in dctx.protected("shared") for f in dctx.features_dirs):
+        failures.append("daily Context.protected still includes features_dirs")
+
+    def decide_daily(role, name, args, extra_event=None):
+        event = {"hookEventName": "PreToolUse", "conversationId": "selftest", "rootConversationId": "selftest",
+                 "cwd": project, "workspacePaths": [project], "toolCall": {"name": name, "args": args, "id": "t"}}
+        if extra_event:
+            event.update(extra_event)
+        return pre_tool(event, project, role)
+
+    feat_dir = (dctx.features_dirs or ("features/",))[0]
+    new_feat = os.path.join(project, feat_dir, "__agy_selftest_nonexistent__.feature")
+    home_gemini = os.path.expanduser("~/.gemini")
+    daily_cases = [
+        ("shared", "write_file", {"Path": os.path.join(project, "gauntlet/config/gauntlet.properties")}, "deny"),
+        ("shared", "edit_file", {"Path": os.path.join(project, "GEMINI.md")}, "deny"),
+        ("shared", "write_file", {"Path": os.path.join(project, ".agents/hooks.json")}, "deny"),
+        ("shared", "write_file", {"Path": os.path.join(home_gemini, "antigravity-cli/settings.json")}, "deny"),
+        ("shared", "run_command", {"CommandLine": "git push --force origin HEAD", "Cwd": project}, "deny"),
+        ("shared", "run_command", {"CommandLine": "gh pr merge 7", "Cwd": project}, "deny"),
+        ("shared", "run_command", {"CommandLine": "export GAUNTLET_MODE=refactor", "Cwd": project}, "deny"),
+        ("shared", "run_command", {"CommandLine": "./gradlew gauntletFast", "WaitMsBeforeAsync": 500, "Cwd": project}, "deny"),
+        ("shared", "run_command", {"CommandLine": "./gradlew gauntletFast", "WaitMsBeforeAsync": 10000, "Cwd": project}, "allow"),
+        ("shared", "invoke_subagent", {"TypeName": "hardener", "Role": "H", "Prompt": "p"}, "deny"),
+        ("shared", "invoke_subagent", {"TypeName": "specifier", "Role": "S", "Prompt": "p"}, "deny"),
+        ("shared", "manage_subagents", {"Action": "list"}, "deny"),
+        ("shared", "send_message", {"Recipient": "root-1", "Message": "done"}, "deny"),
+        ("shared", "run_command", {"CommandLine": "python3 gauntlet/tools/turbo.py run", "Cwd": project}, "deny"),
+        ("shared", "run_command", {"CommandLine": "codex --version", "Cwd": project}, "deny"),
+        ("main", "run_command", {"CommandLine": "codex --version", "Cwd": project}, "deny"),
+        ("shared", "run_command", {"CommandLine": "command -v codex", "Cwd": project}, "allow"),
+        ("shared", "move_file", {"SourcePath": os.path.join(project, "src/main/java/A.java"),
+                                 "TargetPath": os.path.join(project, "src/main/java/B.java")}, "deny"),
+        ("shared", "mcp_unknown_tool", {"x": 1}, "deny"),
+        ("shared", "write_file", {"Path": os.path.join(project, "src/main/java/A.java")}, "allow"),
+        ("hardener", "write_file", {"Path": os.path.join(project, "src/main/java/A.java")}, "allow"),
+    ]
+    for role, name, args, expected in daily_cases:
+        extra = {"conversationId": "sub-1", "rootConversationId": "root-1"} if name == "send_message" else None
+        got = decide_daily(role, name, args, extra)["decision"]
+        mark = "ok  " if got == expected else "FAIL"
+        if got != expected:
+            failures.append(f"daily {role} {name} {args}: {got}, expected {expected}")
+        print(f"{mark} daily/{role:8} {name:20} {json.dumps(args, ensure_ascii=False)[:85]} -> {got}")
+
+    # 3. Creating a new .feature is denied citing gauntlet/RULES.md («Тесты вместо Gherkin»); existing .feature allowed
+    for tname, targs in (
+        ("write_file", {"Path": new_feat}),
+        ("run_command", {"CommandLine": f"cat > {new_feat}", "Cwd": project}),
+    ):
+        dec = decide_daily("shared", tname, targs)
+        ok_nf = (dec["decision"] == "deny" and "gauntlet/RULES.md" in dec.get("reason", "")
+                 and "Тесты вместо Gherkin" in dec.get("reason", ""))
+        if not ok_nf:
+            failures.append(f"daily new .feature {tname}: {dec!r}")
+        print(f"{'ok  ' if ok_nf else 'FAIL'} daily/shared   {tname:20} new .feature -> {dec['decision']}")
+
+    for fdir in dctx.features_dirs:
+        abs_fdir = os.path.join(project, fdir)
+        if not os.path.isdir(abs_fdir):
+            continue
+        existing = sorted(os.path.join(d, fn) for d, _, fns in os.walk(abs_fdir) for fn in fns if fn.endswith(".feature"))
+        if existing:
+            dec_ex = decide_daily("shared", "write_file", {"Path": existing[0]})
+            if dec_ex["decision"] != "allow":
+                failures.append(f"daily existing .feature {existing[0]}: {dec_ex!r}")
+            print(f"{'ok  ' if dec_ex['decision'] == 'allow' else 'FAIL'} daily/shared   write_file           existing .feature -> {dec_ex['decision']}")
+            break
+
+    # 4. Role Stop hooks (--agent hardener) are no-op in daily without running Gradle
+    hd_stop = stop({"hookEventName": "Stop", "conversationId": "selftest", "cwd": project,
+                    "workspacePaths": [project]}, project, ["--agent", "hardener", "--task", "mutationGate"])
+    if hd_stop != {}:
+        failures.append(f"daily hardener stop returned {hd_stop!r}, expected {{}}")
+
+    print("daily selftest: " + ("PASSED" if not failures else f"{len(failures)} FAILED\n" + "\n".join(failures)))
     return 0 if not failures else 1
 
 

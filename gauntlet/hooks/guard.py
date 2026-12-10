@@ -51,8 +51,12 @@ DEFAULT_BASE = "origin/main"
 TEST_CODE = ("src/test/", "src/acceptanceTest/java/")
 GIT_VALUE_OPTIONS = {"-m", "-F", "-C", "-c", "-t", "--message", "--file", "--author", "--date", "--template",
                      "--reuse-message", "--reedit-message", "--fixup", "--squash", "--trailer"}
-HOOK_SWITCH = re.compile(r"(?:^|[\s;&|(])(?:(?:export|unset)\s+GAUNTLET_(?:GUARD|STOP_HOOK)\b|GAUNTLET_(?:GUARD|STOP_HOOK)=)")
-QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+# GAUNTLET_MODE (5.0, gauntlet/hooks/mode.sh) switches the hooks as GAUNTLET_GUARD and GAUNTLET_STOP_HOOK do: setting it
+# from a command is reserved for the human too
+HOOK_SWITCH = re.compile(r"(?:^|[\s;&|(])(?:(?:export|unset)\s+GAUNTLET_(?:GUARD|STOP_HOOK|MODE)\b|GAUNTLET_(?:GUARD|STOP_HOOK|MODE)=)")
+# a string literal in the code of an interpreter (python3 -c, node -e): no shell reads it, and it holds no context of
+# the shell. The quoted strings of a command line are read by quoted_spans.
+CODE_STRING = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
 MUTATING_COMMANDS = {"mv", "cp", "rm", "rmdir", "truncate", "tee", "ln", "chmod", "chown", "touch", "dd",
                      "install", "patch", "unzip", "tar", "rsync", "vi", "vim", "nvim", "nano", "emacs", "ed", "ex",
                      "mkdir", "shred"}
@@ -96,21 +100,47 @@ HOOK_RUNNING = {"commit", "push", "merge", "pull", "am", "rebase", "cherry-pick"
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "mksh", "ash"}                # `-c` may sit in a cluster: bash -lc '...'
 INTERPRETERS = {"python", "python3", "node", "ruby"} | SHELLS              # with -c / -e inline code
 SHELL_LONG_VALUE_OPTIONS = ("--rcfile", "--init-file")
-WRAPPERS = {"sudo", "command", "exec", "nohup", "time", "env", "timeout", "nice", "setsid", "stdbuf", "xargs"}
-# options of wrappers that take a separate value: skipped together with the value so the wrapped command surfaces
+# A wrapper runs the command that stands behind it: that command is judged as if it stood alone. Words of the shell
+# (coproc, builtin, command, exec, time, and zsh's precommand modifiers noglob, nocorrect and -), programs that start
+# another one (env, nice, nohup, setsid, timeout, stdbuf, sudo, doas, ionice, chrt, taskset, caffeinate, arch, flock,
+# xargs) and the multi-call binaries busybox and toybox, whose first operand names the applet. The table holds the
+# options of each that take a separate value: they are skipped together with the value, so that the wrapped command
+# surfaces. A launcher that is not here is a command the guard does not know: what stands behind it is not judged.
+WRAPPERS = {"sudo", "doas", "command", "builtin", "exec", "coproc", "nohup", "time", "env", "timeout", "nice", "ionice",
+            "chrt", "taskset", "setsid", "stdbuf", "caffeinate", "arch", "flock", "busybox", "toybox", "xargs",
+            "noglob", "nocorrect", "-"}
+ZSH_MODIFIERS = {"noglob", "nocorrect", "-"}       # they take no options: the next word is the command
 WRAPPER_VALUE_OPTS = {
-    "sudo": {"-u", "-g", "-p", "-r", "-t", "-C", "-U", "-h", "--user", "--group", "--prompt", "--role",
-             "--type", "--close-from", "--other-user", "--host"},
-    "env": {"-u", "-C", "-S", "--unset", "--chdir", "--split-string"},
+    "sudo": {"-u", "-g", "-p", "-r", "-t", "-C", "-U", "-h", "-D", "-R", "-T", "-c", "-a", "--user", "--group",
+             "--prompt", "--role", "--type", "--close-from", "--other-user", "--host", "--chdir", "--chroot",
+             "--command-timeout", "--login-class", "--auth-type"},
+    "doas": {"-a", "-C", "-u"},
+    "env": {"-u", "-C", "-P", "-a", "--unset", "--chdir", "--argv0"},      # -P: BSD env, -a: GNU env; -S apart
     "exec": {"-a", "--argv0"},
     "time": {"-o", "-f", "--output", "--format"},
-    "command": set(), "nohup": set(), "setsid": set(),
+    "command": set(), "builtin": set(), "nohup": set(), "setsid": set(), "taskset": set(),
+    "busybox": set(), "toybox": set(),
     "timeout": {"-s", "--signal", "-k", "--kill-after"},
     "nice": {"-n", "--adjustment"},
+    "ionice": {"-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"},
+    "chrt": {"-T", "-P", "-D", "--sched-runtime", "--sched-period", "--sched-deadline"},
+    "caffeinate": {"-t", "-w"},
+    "arch": {"-arch", "-d", "-e"},
+    "flock": {"-w", "-E", "--wait", "--timeout", "--conflict-exit-code"},
     "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
-    "xargs": {"-n", "-P", "-L", "-I", "-d", "-E", "-s", "-a", "--max-args", "--max-procs", "--max-lines",
-              "--delimiter", "--eof", "--max-chars", "--arg-file", "--process-slot-var"},
+    "xargs": {"-n", "-P", "-L", "-I", "-J", "-R", "-S", "-d", "-E", "-s", "-a", "--max-args", "--max-procs",
+              "--max-lines", "--delimiter", "--eof", "--max-chars", "--arg-file", "--process-slot-var"},
 }
+WRAPPER_OPERANDS = {"timeout": 1, "chrt": 1, "taskset": 1, "flock": 1}   # the duration, the priority, the mask, the lock
+WRAPPER_LONG_NAMES = {"arch"}               # -x86_64, -arm64e: one option each, no cluster of letters
+GNU_NAMES = {"gtimeout": "timeout", "genv": "env", "gnice": "nice", "gnohup": "nohup", "gstdbuf": "stdbuf",
+             "gtime": "time", "gxargs": "xargs"}        # coreutils and findutils beside the BSD programs of macOS
+# Behind these a command still runs in the shell itself; behind any other wrapper it is another process, and its
+# `cd` moves nothing: `env cd /tmp` runs /usr/bin/cd, `coproc cd /tmp` a subshell, `exec cd /tmp` leaves no shell.
+SHELL_OWN_WRAPPERS = {"command", "builtin"} | ZSH_MODIFIERS
+OTHER_PROCESS = "(another process)"        # the mark words_of leaves among the wrappers it has seen
+SPLIT_AGAIN = "(split again)"              # ... and its mark for words that are split out of one word of the line
+LOOKS_UP = "(looks up)"                    # ... and for `command -v`, `command -V`: the words that follow are looked up
 SHELL_KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{"}   # `then rm x` runs rm
 GRADLE = {"gradlew", "gradle"}
 GRADLE_PATH_OPTIONS = {"-p", "--project-dir", "-g", "--gradle-user-home", "--project-cache-dir", "-b", "--build-file",
@@ -165,13 +195,15 @@ def main():
     agent = event.get("agent_type") or "main"
     tool = event.get("tool_name", "")
     params = event.get("tool_input") or {}
-    ctx = Context(project)
+    profile = "daily" if event.get("profile") == "daily" else "full"
+    ctx = Context(project, profile=profile)
     if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
         path = params.get("file_path") or params.get("notebook_path") or ""
         reason = (user_config_reason(path, (project, event.get("cwd")))
                   or path_violation(agent, ctx.relative(path), ctx))
     elif tool == "Bash":
-        reason = bash_violation(agent, params.get("command", ""), ctx, event.get("cwd") or project)
+        agy = bool(event.get("agy") or event.get("vendor") == "agy")
+        reason = bash_violation(agent, params.get("command", ""), ctx, event.get("cwd") or project, agy=agy)
     else:
         reason = None
     if reason:
@@ -180,6 +212,11 @@ def main():
             "permissionDecision": "deny",
             "permissionDecisionReason": "[gauntlet guard] " + reason}}))
     return 0
+
+
+class Unreadable(Exception):
+    """A command line the guard does not read the way every shell does - bash and zsh read it differently: no rule
+    judges such a line, bash_violation refuses it."""
 
 
 class JudgeTimeout(BaseException):
@@ -199,8 +236,9 @@ def nesting_depth(command):
     return deepest
 
 
-def bash_violation(agent, command, ctx, cwd):
+def bash_violation(agent, command, ctx, cwd, agy=False):
     """command_violation, refused instead of crashing or running out of time."""
+    TICKED.clear()
     depth = nesting_depth(command)
     if depth > MAX_NESTING:
         return TOO_COMPLEX.format(f"$( ... ) nested {depth} levels deep")
@@ -211,7 +249,9 @@ def bash_violation(agent, command, ctx, cwd):
         previous = signal.signal(signal.SIGALRM, expired)
         signal.alarm(JUDGE_SECONDS)
     try:
-        return command_violation(agent, command, ctx, cwd)
+        return command_violation(agent, command, ctx, cwd, agy=agy)
+    except Unreadable as unreadable:
+        return TOO_COMPLEX.format(unreadable)
     except RecursionError:
         return TOO_COMPLEX.format("it nests too deeply to read")
     except JudgeTimeout:
@@ -244,8 +284,9 @@ def module_dirs_of(value):
 class Context:
     """Where the specification lives, which branch is the base, and whether the spec is frozen."""
 
-    def __init__(self, project):
+    def __init__(self, project, profile="full"):
         self.project = project
+        self.profile = "daily" if profile == "daily" else "full"
         props = read_properties(os.path.join(project, PROPERTIES))
         # module = the Gradle build directories inside a monorepo, comma-separated ("" = the repository root)
         self.modules = module_dirs_of(props.get("module"))
@@ -333,11 +374,15 @@ class Context:
     def role_scope(self, agent):
         """Where a role may write: () is read-only - the reviewer and the checker, the subagent that runs the
         read-only cards of the core (code maps, framework checks, the critic, refuters); None is no role."""
+        if self.profile == "daily":
+            return None
         return {"specifier": self.features_dirs, "hardener": self.test_code, "reviewer": (), "checker": ()}.get(agent)
 
     def protected(self, agent):
         paths = [p.rstrip("/") for p in HUMAN_OWNED]
         paths += [d.rstrip("/") for d in self.gauntlet_build_dirs]
+        if self.profile == "daily":
+            return paths
         if agent != "specifier" or self.frozen:
             paths += [d.rstrip("/") for d in self.features_dirs]
         if agent == "hardener":
@@ -522,6 +567,10 @@ def path_violation(agent, rel, ctx):
     if is_gauntlet_build(rel, ctx):
         return (f"{rel} is Gauntlet's internal build directory (caches, history, stamps, logs). "
                 f"Run ./gradlew instead of modifying it directly.")
+    if ctx.profile == "daily":
+        if is_new_feature(rel, ctx):
+            return daily_new_feature_reason(rel)
+        return None
     scope = ctx.role_scope(agent)
     if scope is not None:
         if not scope:
@@ -545,9 +594,57 @@ def frozen_reason(rel):
             f"changes an approved spec (on GitHub, or in a session with GAUNTLET_GUARD=off).")
 
 
+FEATURE_TOKEN = re.compile(r"[^\s'\"`;|&()<>=:,\]\[]*\.feature(?![\w-])", re.IGNORECASE)
+
+
+def daily_new_feature_reason(rel):
+    return (f"{rel} is a new .feature file: creating new Gherkin scenarios is disabled in daily mode "
+            f"(gauntlet/RULES.md, «Тесты вместо Gherkin»). Write unit or integration tests instead; "
+            f"editing an existing .feature file is allowed when the task card changes its behaviour.")
+
+
+def is_new_feature(rel, ctx):
+    if not rel or not rel.lower().endswith(".feature"):
+        return False
+    return not os.path.lexists(os.path.join(ctx.project, rel))
+
+
+def daily_new_feature_mention(text, cwd, ctx):
+    """Refuse when text mentions a .feature path inside the project that does not exist yet (or cannot be resolved)."""
+    for m in FEATURE_TOKEN.finditer(text or ""):
+        token = m.group(0)
+        if unresolvable(token) or not known(cwd):
+            return daily_new_feature_reason(token)
+        expanded = expand(token, cwd, ctx.project)
+        rels = [r for r in (ctx.relative(expanded, c) for c in candidates(cwd, ctx.project)) if r is not None]
+        if any(is_new_feature(r, ctx) for r in rels):
+            return daily_new_feature_reason(rels[0])
+    return None
+
+
+def is_removing_command(words):
+    if not words:
+        return False
+    cmd = os.path.basename(words[0])
+    if cmd in ("rm", "rmdir", "shred"):
+        return True
+    if cmd == "git":
+        idx = git_subcommand_index(words[1:])
+        return idx >= 0 and words[1 + idx] == "rm"
+    return False
+
+
 # ----------------------------------------------------------------------------- shell
 
-def command_violation(agent, command, ctx, cwd=None):
+def command_violation(agent, command, ctx, cwd=None, agy=False, whole=None, line=None, again=False, handed=False):
+    """whole: the text of the command line this command is a part of - what a write is matched against, with the
+    text of the command itself, when the guard does not know its path (whole_text). None for the command line.
+    line: the command lines this command is a part of, as they are written - where a variable may be given a
+    value (line_sets). again: the command is code that the shell reads once more, see made_name. handed: what a
+    command of it prints is handed on - it is the body of a substitution, or code of a line that pipes on what it
+    prints or may give the name of a program another meaning (says_only)."""
+    expression = isinstance(command, Expression)        # the body of $(( ... )), from nested_violation
+    line = (line + "\n" if line else "") + (command if expression else printed_apart(command, line or ""))
     command = shell_code(command)           # no comments, no continuation lines, no heredoc bodies
     reason = human_only(command, ctx, cwd)
     if reason:
@@ -556,11 +653,17 @@ def command_violation(agent, command, ctx, cwd=None):
     read_only = scope is not None and not scope
     protected = ctx.protected(agent)
     cwd = cwd or ctx.project
-    reason = nested_violation(agent, command, ctx, cwd)
+    whole = (whole + "\n" if whole else "") + whole_text(command)
+    handed = handed or handed_on(command) or REDEFINES.search(line) is not None
+    reason = nested_violation(agent, command, ctx, cwd, agy=agy, whole=whole, line=line, again=again, handed=handed)
     if reason:
         return reason
     # inside quotes these characters are text: a quoted payload on several lines stays one word of its carrier
-    neutral = QUOTED.sub(lambda m: re.sub(r"[>;&|()`\n]", "_", m.group(0)), command)
+    neutral = neutralised(command)
+    if not agy:
+        bg_reason = logged_run_background_violation(command, handed)
+        if bg_reason:
+            return bg_reason
     statements = STATEMENT_END.split(neutral)
     reason = container_substitution(neutral)
     if reason:
@@ -568,8 +671,22 @@ def command_violation(agent, command, ctx, cwd=None):
     hidden = unexpanded_redirect(neutral) if read_only else None
     if hidden:
         return unexpanded_reason(agent, hidden)
-    substituted = before_substitution(neutral) if read_only else set()
-    for segment, words, cwd in walk(segments_scoped(neutral), cwd, ctx.project):
+    # A command whose name bash makes - from a variable, a substitution or a brace expansion - or matches as a
+    # pattern: the guard does not know what runs, so no rule that goes by the name of a command applies, the rules
+    # of git that only the human passes among them. Every role is refused. The reason names what the role was
+    # told before: a read-only role the word, the others a protected path that the line names. A name that is
+    # written out behind a directory a variable or a quoted substitution gives is no such word (made_name).
+    made = None if expression else made_command_word(neutral, command, line, again)
+    if made:
+        if read_only:
+            reason = unexpanded_reason(agent, made) if unresolvable(made) else None
+        else:
+            hit = next((p for p in protected if mentions(command, p)), None)
+            reason = protected_reason(agent, hit, ctx) if hit else user_config_mention(command)
+        return (reason or MADE_COMMAND_REASON.format(with_backticks(made))) + " " + MADE_COMMAND_HINT
+    later = {}
+    substituted = before_substitution(neutral, later)
+    for segment, words, cwd in alternatives(walk(segments_scoped(neutral), cwd, ctx.project)):
         for target in redirect_targets(segment, cwd, ctx.project):
             reason = write_violation(agent, target, cwd, ctx, protected, read_only, scope, "writing " + target)
             if reason:
@@ -578,15 +695,46 @@ def command_violation(agent, command, ctx, cwd=None):
         reason = docker_mount_violation(agent, words, raw, cwd, ctx, protected, read_only, scope, full_command=command)
         if reason:
             return reason
-        if agent != "main":
+        if risk_baseline_started(words, segment, raw):
+            return RISK_BASELINE_OWNER
+        reason = risk_map_write_violation(words, segment, raw, cwd, ctx)
+        if reason:
+            return reason
+        if agent != "main" or ctx.profile == "daily":
             if turbo_started(words, segment, raw):
-                return TURBO_MAIN_ONLY.format(agent)
+                return TURBO_DAILY_DISABLED if ctx.profile == "daily" else TURBO_MAIN_ONLY.format(agent)
             cli = vendor_cli(words, segment)
             if cli:
-                return VENDOR_CLI_MAIN_ONLY.format(cli, agent)
-        for log in logged_run_logs(words):
+                return (VENDOR_CLI_DAILY_DISABLED.format(cli) if ctx.profile == "daily"
+                        else VENDOR_CLI_MAIN_ONLY.format(cli, agent))
+        # The --log of a logged run is a file the run writes. The words of the run go on after a substitution, and a
+        # --log among them counts; a --log whose word a substitution or a variable makes is a path the guard
+        # cannot read: every role is refused - at every substitution of the simple command, not at the first one
+        # alone. A read-only role is told what its role may write, and the same hint.
+        run = words + substituted.get(segment, [])
+        logged = is_logged_run(run) and not says_only(words, handed)    # what only names the run writes no log
+        made = None
+        if segment in substituted and logged:
+            made = made_log(words, segment[-1:].strip() != "")
+            for count, glued in later.get(segment, ()):
+                if glued is None:
+                    continue                    # a word that goes on from a substitution: no substitution of its own
+                before = substituted[segment][:count]
+                if glued and before[-1:] in (["<"], [">"]):
+                    before, glued = before[:-1], False          # <( ... ) and >( ... ): the word is the substitution
+                made = made or made_log(words + before, glued)
+        if made:
+            if read_only:
+                return unexpanded_reason(agent, made) + " " + UNRESOLVED_PATH_HINT
+            return LOGGED_RUN_LOG_REASON.format(with_backticks(made)) + " " + UNRESOLVED_PATH_HINT
+        for log in logged_run_logs(run) if logged else ():
             if read_only and unexpanded_word(log):
-                return unexpanded_reason(agent, log)
+                # the hint is for a variable and a substitution; a ~ is neither
+                return (unexpanded_reason(agent, as_written(log, neutral, command))
+                        + (" " + UNRESOLVED_PATH_HINT if unresolvable(log) else ""))
+            if unresolvable(expand(log, cwd, ctx.project)) or set_on_the_line(log, whole):
+                return (LOGGED_RUN_LOG_REASON.format(with_backticks(as_written(log, neutral, command))) + " "
+                        + UNRESOLVED_PATH_HINT)
             for target in (log, log + ".stamp.json"):
                 reason = write_violation(agent, target, cwd, ctx, protected, read_only, scope,
                                          "writing the --run-logged log " + target)
@@ -605,45 +753,100 @@ def command_violation(agent, command, ctx, cwd=None):
             return reason
         if judged:
             continue                    # what it writes is the difference judged above, whatever names it holds
+        creating = not is_removing_command(words)
+        in_sub = segment in substituted
+        if in_sub and known(cwd):
+            # `install -d -m $(...) DIR`: the substitution is the value of an option, the directories are written
+            # out - one that is refused is refused as it is with `-m 755`, without the hint to spell a path out.
+            # What these words do not refuse is matched as text below, as before
+            written = directories_written_out(words, substituted[segment], segment[-1:].strip() != "", later.get(segment, ()))
+            for name in written_words(written) if written else ():
+                if not unresolvable(name):
+                    reason = (write_violation(agent, name, cwd, ctx, protected, read_only, scope, "this command",
+                                              creating=creating)
+                              or user_config_reason(expand(name, cwd, ctx.project), candidates(cwd, ctx.project)))
+                    if reason:
+                        return reason
         tokens = [] if inline_code(words) else path_tokens(words, cwd, ctx.project)
         for token in tokens:
-            reason = write_violation(agent, token, cwd, ctx, protected, read_only, scope, "this command")
+            reason = write_violation(agent, token, cwd, ctx, protected, read_only, scope, "this command",
+                                     creating=creating)
             if reason:
-                return reason
+                add_hint = token_needs_unresolved_hint(token, words, cwd, ctx.project, in_sub)
+                return reason + (" " + UNRESOLVED_PATH_HINT if add_hint and UNRESOLVED_PATH_HINT not in reason else "")
         if known(cwd) and not inline_code(words):
             for name in new_names(words, cwd):
-                reason = write_violation(agent, os.path.join(str(cwd), name), cwd, ctx, protected, read_only, scope, "this command")
+                reason = write_violation(agent, os.path.join(str(cwd), name), cwd, ctx, protected, read_only, scope,
+                                         "this command", creating=creating)
                 if reason:
-                    return reason
+                    add_hint = token_needs_unresolved_hint(name, words, cwd, ctx.project, in_sub)
+                    return reason + (" " + UNRESOLVED_PATH_HINT if add_hint and UNRESOLVED_PATH_HINT not in reason else "")
         # the user's agent configuration has no text match below, and path_tokens keeps only the names it finds:
         # `cd ~ && cp /tmp/x .env` writes a ~/.env that does not exist yet
         for word in [] if inline_code(words) else written_words(words):
             reason = user_config_reason(expand(word, cwd, ctx.project), candidates(cwd, ctx.project))
             if reason:
-                return reason
+                add_hint = token_needs_unresolved_hint(word, words, cwd, ctx.project, in_sub)
+                return reason + (" " + UNRESOLVED_PATH_HINT if add_hint and UNRESOLVED_PATH_HINT not in reason else "")
         # What the tokens cannot tell is matched as text. Inline code (`python -c ...`): the whole command. A
-        # write whose path comes from a variable or after a cd the hook could not follow: the whole command
-        # outside quotes - the value may be set anywhere in it. A write that names no path at all, takes its
-        # paths from a pipe (`git pull`, `... | xargs rm`) or names a file that does not exist yet, which the
-        # tokens leave out (`mv /tmp/x AGENTS.md`, `dd of=.mcp.json`): its own statement - a neighbour that only
-        # reads gauntlet/ is not its target.
+        # write whose path comes from a variable, whose words go on into a substitution (the segment ends where
+        # `$(`, a backtick, `<(` or `>(` starts, so what follows is not among its words) or that runs after a cd
+        # the hook could not follow: the whole command line outside quotes, the values of its assignments and the
+        # bodies of its substitutions (whole_text) - the value may be set, and the path may go on, anywhere in
+        # it - and the words of the same command after the substitution, whatever their quotes.
+        # A write that names no path at all, takes its paths from a pipe (`git pull`, `... | xargs rm`) or names
+        # a file that does not exist yet, which the tokens leave out (`mv /tmp/x AGENTS.md`, `dd of=.mcp.json`):
+        # its own statement - a neighbour that only reads gauntlet/ is not its target.
+        hint = ""
         if inline_code(words):
             text = command
-        elif unresolvable(segment) or not known(cwd):
-            text = without_gradle_tasks(QUOTED.sub("''", command))
+            hint = " " + INLINE_CODE_HINT
+        elif unresolvable(segment) or in_sub or not known(cwd):
+            text = whole
+            if in_sub:
+                text += "\n" + " ".join(substituted[segment])   # its own words after the substitution, quoted or not
+            if unresolvable(segment) or in_sub:
+                hint = " " + UNRESOLVED_PATH_HINT
         elif not tokens or XARGS.search(segment) or unseen(words, cwd):
-            text = without_gradle_tasks(QUOTED.sub("''", next((s for s in statements if segment in s), command)))
+            text = without_gradle_tasks(unquoted(next((s for s in statements if segment in s), command)))
         else:
             continue
         hit = next((p for p in protected if mentions(text, p)), None)
         if hit:
-            return protected_reason(agent, hit, ctx)
+            return protected_reason(agent, hit, ctx) + hint
+        if ctx.profile == "daily" and creating:
+            reason = daily_new_feature_mention(text, cwd, ctx)
+            if reason:
+                return reason + hint
         # the user's agent configuration where the written paths are not known (code, a variable, a pipe); the ones
         # that are known were judged above - `cp ~/.env .env.local` only reads ~/.env
-        reason = user_config_mention(text) if inline_code(words) or unresolvable(segment) or not known(cwd) \
+        reason = user_config_mention(text) if inline_code(words) or unresolvable(segment) or in_sub or not known(cwd) \
             or XARGS.search(segment) else None
         if reason:
-            return reason
+            return reason + hint
+        if in_sub and scope:
+            # a role with a scope: the text match knows the protected paths, not the scope - and what follows the
+            # substitution may lie outside it. Refused like a path from a variable, whatever the text names.
+            return (f"The {agent} may only change files under {', '.join(scope)} (the words of this command go on "
+                    f"into a substitution, and the guard does not know what it writes). {UNRESOLVED_PATH_HINT}")
+    # A redirection whose file comes from a variable or a substitution: the value may be set, and the path may go
+    # on, anywhere in the command line - a protected name or the user's agent configuration in its text
+    # (whole_text) is a refusal. What the guard reads of such a word was judged above, and a read-only role was
+    # refused before that. A role with a scope is refused whatever the line names: for a variable by
+    # write_violation above, and here where the word starts with a substitution - the statement ends where the
+    # substitution starts, so its file is no word of it - or holds a variable the guard reads and the line may
+    # set. A word that starts as written (`> /tmp/run-$(date +%s).log`) was judged by that start.
+    hidden = unresolved_redirect(neutral, ctx.project, whole)
+    if hidden:
+        hit = next((p for p in protected if mentions(whole, p)), None)
+        reason = (protected_reason(agent, hit, ctx) if hit
+                  else (daily_new_feature_mention(whole, cwd, ctx) if ctx.profile == "daily" else None)
+                  or user_config_mention(whole))
+        if reason:
+            return reason + " " + UNRESOLVED_PATH_HINT
+        if scope and (hidden == "$" or hidden.startswith("`") or set_on_the_line(hidden, whole)):
+            return (f"The {agent} may only change files under {', '.join(scope)} (the file of a redirection comes from "
+                    f"a variable or a substitution, and the guard does not know what it writes). {UNRESOLVED_PATH_HINT}")
     return None
 
 
@@ -1590,16 +1793,353 @@ def _docker_reading_violation(agent, dwords, raw, cwd, ctx, protected, read_only
     return None
 
 
+LOGGED_RUN_BG_REASON = (
+    "Running stop_gate.py --run-logged in the shell background ({}) is refused: the environment does not track a "
+    "shell background job and will not re-invoke the session when it ends. Run stop_gate.py --run-logged in the "
+    "foreground, or pass run_in_background on the Bash tool call."
+)
+
+
+def is_logged_run(words):
+    return (bool(words) and any(os.path.basename(w) == "stop_gate.py" for w in words)
+            and any(long_opt(a, "--run-logged", 4) for a in words[1:]))
+
+
+SEARCH_PROGRAMS = frozenset({"rg", "grep", "egrep", "fgrep", "zgrep", "ag", "ack"})     # and `git grep`: they run nothing
+LIST_OPENERS = frozenset({"{", "if", "while", "until", "for", "select", "case"})        # a compound command starts ...
+LIST_CLOSERS = frozenset({"}", "fi", "done", "esac"})                                   # ... and ends
+LIST_WORDS = frozenset({"then", "else", "elif", "do", "!", "time"})                     # a command follows them
+
+
+PRINT_PROGRAMS = frozenset({"echo", "printf", "print"})     # they say their arguments and run nothing
+
+
+def says_only(words, handed):
+    """True when the simple command runs nothing, whatever its arguments name. A program that searches (rg, grep,
+    git grep): the script and the option are what it looks for, and what it looks in. A program that prints (echo,
+    printf, print): they are what it says - unless what it says is handed on (`handed`, see handed_on): a shell
+    that reads it runs it, and the value of a substitution makes the words of another command."""
+    program = os.path.basename(words[0]) if words else ""
+    if program in SEARCH_PROGRAMS or program == "git" and git_subcommand(words[1:]) == "grep":
+        return True
+    return program in PRINT_PROGRAMS and not handed
+
+
+def handed_on(code):
+    """True when what a command of this code prints may be read by another command of it: the code holds a pipe
+    (`echo ... | sh`, behind a filter or a compound command as well) or a process substitution (`> >(sh)`, and
+    zsh's `=( ... )`, which an array is written like)."""
+    return (bool(pipe_points(code)) or any(kind in ("<(", ">(") for _, _, kind in substitutions(code, True))
+            or "=(" in neutralised(code))
+
+
+def starts_logged_run(words, handed=True):
+    """The simple command starts stop_gate.py --run-logged: the option stands after the word of the script - the
+    program itself or an operand of the program that runs it (python3, behind any wrapper). A word whose file name
+    comes from a variable or a substitution may be the script: with it the option counts from `--run-` on (`--run`
+    alone is an option of other tools). A program that searches or prints runs nothing (says_only)."""
+    if not words or says_only(words, handed):
+        return False
+    script = made = False
+    for word in words:
+        if script and long_opt(word, "--run-logged", 4) or made and long_opt(word, "--run-logged", 6):
+            return True
+        name = os.path.basename(word)
+        script = script or name == "stop_gate.py"
+        made = made or unresolvable(name)
+    return False
+
+
+def substitutions(command, process=False):
+    """(start, end, how it opens) of every substitution the shell runs as it reads the command line: `$(` and a
+    backtick - outside quotes, inside a double-quoted string and inside what such a string holds
+    (`"${X:-$(...)}"`) - and, with process, a process substitution `<(` or `>(` outside quotes. Not the ones inside
+    single quotes, and not the ones inside the body of another substitution: a body is a command line of its own.
+    end is the index just past the parenthesis or the backtick that closes it - past the end of the line when it
+    never closes."""
+    found, i, n = [], 0, len(command)
+
+    def held(parts):
+        for kind, start, end, inner in parts:
+            if kind in ("$(", "`"):
+                found.append((start, end, kind))
+            elif inner:
+                held(inner)
+
+    while i < n:
+        c = command[i]
+        if c == "\\":
+            i += 2
+        elif command.startswith("$'", i):
+            i = ansi_c_end(command, i + 2)
+        elif c == "'":
+            end = command.find("'", i + 1)
+            i = n if end < 0 else end + 1
+        elif c == '"':
+            i, parts = string_parts(command, i)
+            held(parts)
+        elif command.startswith("$(", i) or process and command.startswith(("<(", ">("), i):
+            end = substitution_end(command, i + 2)
+            found.append((i, end, command[i:i + 2]))
+            i = end
+        elif c == "`":
+            end = backtick_end(command, i + 1)
+            found.append((i, end, c))
+            i = end
+        else:
+            i += 1
+    return found
+
+
+def substitutions_apart(command):
+    """(the command line with every substitution written as one `$___` of the same length, [(its body, True for a
+    process substitution)]): $( ... ), backticks, <( ... ) and >( ... ), unquoted or inside double quotes
+    (substitutions). What a substitution runs is a command line of its own; in the line it stands in it is a part
+    of a word, so the words of a command go on after it, and its ; & | ( ) end nothing there."""
+    out, bodies, last, n = [], [], 0, len(command)
+    for start, end, kind in substitutions(command, True):
+        end, close = min(end, n), ("`" if kind == "`" else ")")
+        closed = command[end - 1:end] == close and end > start + len(kind)
+        body = command[start + len(kind):end - 1] if closed else command[start + len(kind):end]
+        if kind == "`":
+            body = re.sub(r"\\([`$\\])", r"\1", body)       # the shell removes one level of backslashes before it runs the body
+        bodies.append((body, kind in ("<(", ">(")))
+        out.append(command[last:start] + "$" + "_" * (end - start - 1))
+        last = end
+    out.append(command[last:])
+    return "".join(out), bodies
+
+
+def quoted_spans(text):
+    """The quoted strings of a command line, as the shell pairs their quotes: [(start, end, parts)] - parts is None
+    for a single-quoted string and string_parts for a double-quoted one. A backslash outside quotes takes the next
+    character; a quote that never closes is a character."""
+    spans, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+        elif text.startswith("$'", i):
+            end = ansi_c_end(text, i + 2)
+            if end <= n:
+                spans.append((i + 1, end, None))
+            i = end if end <= n else i + 2
+        elif c == "'":
+            end = text.find("'", i + 1)
+            if end >= 0:
+                spans.append((i, end + 1, None))
+            i = end + 1 if end >= 0 else i + 1
+        elif c == '"':
+            end, parts = string_parts(text, i)
+            if end <= n:
+                spans.append((i, end, parts))
+            i = end if end <= n else i + 1
+        else:
+            i += 1
+    return spans
+
+
+def neutralised(command):
+    """The command line with the characters that are text inside quotes written as _; every offset stays. Inside a
+    double-quoted string the quotes of what it holds - of a substitution, of a ${ ... } - are text of that string
+    for the command line it stands in, and are written as _ too: what is left of a string holds no quote but its
+    own two, and whoever reads the line from here on pairs them alike."""
+    out, last = [], 0
+    for start, end, parts in quoted_spans(command):
+        text = list(re.sub(r"[>;&|()`\n]", "_", command[start:end]))
+        for _, a, b, _ in parts or ():
+            for k in range(a - start, min(b, end) - start):
+                if text[k] in "'\"":
+                    text[k] = "_"
+        out.append(command[last:start] + "".join(text))
+        last = end
+    out.append(command[last:])
+    return "".join(out)
+
+
+def unquoted(text):
+    """The command line with every quoted string written as ''."""
+    out, last = [], 0
+    for start, end, _ in quoted_spans(text):
+        out.append(text[last:start] + "''")
+        last = end
+    out.append(text[last:])
+    return "".join(out)
+
+
+def carried_code(piece):
+    """The command lines a simple command hands on to run: the code of another shell (bash -c, su -c, find -exec),
+    of eval, and a program a shell reads from a here-string or a heredoc."""
+    return shell_payloads(words_of(piece)) + stdin_programs(piece)
+
+
+def holds_logged_run(code, depth=0, handed=False):
+    """True when this piece of a command line starts stop_gate.py --run-logged anywhere in it: as a command of its
+    own, in the code a command hands on (carried_code), in a program piped into a shell, in a substitution. In code
+    nested deeper than the reader follows the text decides: the option is there or it is not.
+    handed: what a command of this piece prints is handed on - then the words of an echo count as a run, as they
+    do where the piece itself pipes them on, and in the body of a substitution (says_only)."""
+    if depth > 8:
+        return "--run-" in code
+    code = shell_code(code)
+    flat, bodies = substitutions_apart(code)
+    neutral = neutralised(flat)
+    handed = handed or bool(pipe_points(flat)) or any(process for _, process in bodies) or "=(" in neutral
+    last = 0
+    for m in [*separators(neutral), None]:
+        if m and not unescaped(neutral, m.start()):
+            continue                            # \( \) \; are characters of a word
+        end = m.start() if m else len(neutral)
+        if starts_logged_run(words_of(neutral[last:end]), handed):
+            return True
+        if any(holds_logged_run(inner, depth + 1, handed) for inner in carried_code(code[last:end])):
+            return True
+        if m:
+            last = m.end()
+    return any(holds_logged_run(inner, depth + 1, True) for inner in [body for body, _ in bodies] + piped_shell_code(code))
+
+
+def logged_run_background_violation(command, handed=False):
+    """The refusal of stop_gate.py --run-logged that the shell would leave running behind the command line, or None.
+    The run is behind it when the list it stands in ends with & - the whole list: `a && b &`, `a || b &`, a pipeline,
+    a group `{ ...; } &`, a subshell `( ... ) &`, an if / while / for / case command, at the nesting level of that & -
+    and when it is the command of `coproc` (behind zsh's `repeat COUNT` as well), of nohup or of setsid. The run counts
+    wherever the job holds it (holds_logged_run). `|&` is a pipe, `;&` ends a case clause; a job without the run -
+    `sleep 5 & RUN`, `./server.sh & disown; RUN` - refuses nothing. What a substitution, a nested shell or eval runs
+    is a command line of its own and is judged as one by command_violation; a process substitution - here.
+    When the compound commands of the line do not pair up, the reader does not know where its lists start, and
+    every & after the run counts.
+    handed: what a command of the line prints is handed on, see says_only - the caller knows of the lines this one
+    is a part of, the pipes and the process substitutions of the line itself count here. What the command of a
+    coproc prints goes down a pipe that the shell holds: it is handed on as well, whoever reads that pipe."""
+    flat, bodies = substitutions_apart(command)
+    for body, process in bodies:
+        reason = logged_run_background_violation(shell_code(body), True) if process else None
+        if reason:
+            return reason
+    neutral = neutralised(flat)
+    handed = handed or bool(pipe_points(flat)) or any(process for _, process in bodies) or "=(" in neutral
+    jobs, background, disowned, lost = [], [], [], False    # jobs: (start, end, what leaves it running)
+    frames = [[0, None, None]]      # per open ( or compound command: [where its list starts, ( or the keyword, coproc]
+    last, test, joined = 0, False, False
+    for m in [*separators(neutral), None]:
+        if m and not unescaped(neutral, m.start()):
+            continue                            # \( \) \; are characters of a word
+        end = m.start() if m else len(neutral)
+        piece, sep = neutral[last:end], m.group(0) if m else ""
+        tokens = piece.split()
+        seen = []
+        words = words_of(piece, seen)
+        wrapper = next((w for w in seen if w in ("nohup", "setsid")), None)
+        if wrapper and (starts_logged_run(words, handed)
+                        or any(holds_logged_run(code, 0, handed) for code in carried_code(command[last:end]))):
+            return LOGGED_RUN_BG_REASON.format(wrapper)
+        if words and words[0] == "disown":
+            disowned.append(last)
+        coproc = None
+        if test:                                # the words of [[ ... ]]: no command, no keyword
+            test = "]]" not in tokens
+        else:
+            k = 0
+            while k < len(tokens):
+                token = tokens[k]
+                if token == "coproc" and coproc is None:
+                    coproc = last
+                    if tokens[k + 2:k + 3] and tokens[k + 2] in LIST_OPENERS and tokens[k + 1] not in LIST_OPENERS:
+                        k += 1                  # coproc NAME { ...; }
+                elif token in LIST_CLOSERS:
+                    if frames[-1][1] in (None, "("):
+                        lost = True
+                    else:
+                        held = frames.pop()[2]
+                        if held is not None:
+                            jobs.append((held, end, "coproc"))
+                elif token in LIST_OPENERS:
+                    frames.append([last, token, coproc])
+                    coproc = None
+                elif token == "time" and tokens[k + 1:k + 2] == ["-p"]:
+                    k += 1
+                elif token == "repeat" and tokens[k + 1:k + 2]:
+                    k += 1                      # zsh: repeat COUNT - the command of the loop follows the count
+                elif token not in LIST_WORDS:
+                    break
+                k += 1
+            rest = tokens[k:]
+            if coproc is not None and not (sep == "(" and len(rest) <= 1):
+                jobs.append((coproc, end, "coproc"))        # coproc and a simple command
+                coproc = None
+            if rest[:1] == ["function"] and "{" in rest[2:4]:
+                frames.append([last, "{", None])            # function name { ...; }
+            test = rest[:1] == ["[["] and "]]" not in rest
+        if tokens:
+            joined = False
+        if sep == "(":
+            frames.append([m.end(), "(", coproc])           # a subshell, the () of a function, a case pattern, (( ))
+        elif sep == ")":
+            while len(frames) > 1 and frames[-1][1] != "(":
+                frames.pop()                    # the words of an array or of a pattern are no commands
+            if len(frames) > 1:
+                held = frames.pop()[2]
+                if held is not None:
+                    jobs.append((held, m.end(), "coproc"))
+            else:
+                lost = True
+        elif sep in ("&&", "||", "|"):
+            joined = True                       # the list goes on, on the next line as well
+        elif sep == "&" and neutral[m.start() - 1:m.start()] not in ("|", ";"):     # |& is a pipe, ;& ends a case clause
+            jobs.append((frames[-1][0], m.start(), "&"))
+            background.append(m.start())
+            frames[-1][0] = m.end()
+        elif sep == ";" or sep == "\n" and not joined:
+            if not test:
+                frames[-1][0] = m.end()
+        if m:
+            last = m.end()
+    if (lost or len(frames) > 1) and background:
+        jobs.append((0, background[-1], "&"))
+    for start, end, how in jobs:
+        if holds_logged_run(command[start:end], 0, handed or how == "coproc"):
+            if how == "&" and any(at > end for at in disowned):
+                how = "disown"
+            return LOGGED_RUN_BG_REASON.format(how)
+    return None
+
+
+LOGGED_RUN_LOG_REASON = ("This command is refused for every role: the guard cannot read {} as the path of the --log that "
+                         "stop_gate.py --run-logged writes. Leave --log out (the run prints the path of its default log) "
+                         "or give it a path as written.")
+
+
+def made_log(words, glued):
+    """The word of a --log that a substitution makes, as the refusal names it, or None. `words` are the words of
+    a logged run up to a substitution its simple command goes on into: `--log $(...)`, `--log=$(...)`,
+    `--log=/tmp/x$(...)`, `--log /tmp/x$(...)`; `glued`: the last of them goes on into the substitution. A --log
+    whose word ends before the substitution is written out."""
+    if not words:
+        return None
+    last = words[-1]
+    if long_opt(last, "--log", 4) and ("=" not in last or glued):
+        return (last.split("=", 1)[1] if "=" in last else "") + "$( ... )"
+    if glued and len(words) > 1 and long_opt(words[-2], "--log", 4) and "=" not in words[-2]:
+        return last + "$( ... )"
+    return None
+
+
+def as_written(word, neutral, command):
+    """A word of the neutralised command line as the command spells it: neutralising keeps every offset."""
+    at = neutral.find(word)
+    return command[at:at + len(word)] if at >= 0 and len(neutral) == len(command) else word
+
+
 def logged_run_logs(words):
     """The files `python3 .../stop_gate.py --run-logged <task> --log <file>` may write - the Gradle output, and a
     stamp next to it: a write like a redirection, judged by the protected paths and the role's scope. Every --log
     counts: argparse takes the last one, so a first `--log /tmp/ok.log` must not vouch for a second one. argparse
     takes any unambiguous prefix (--lo, --ru); --log of the reading modes (--verify-green, --verify-ran) is no write.
     The script may be the program itself (`gauntlet/hooks/stop_gate.py --run-logged ...`) or an interpreter's."""
-    args = words[1:]
-    if not any(os.path.basename(w) == "stop_gate.py" for w in words) \
-            or not any(long_opt(a, "--run-logged", 4) for a in args):
+    if not is_logged_run(words):
         return []
+    args = words[1:]
     logs = []
     for i, a in enumerate(args):
         if long_opt(a, "--log", 4):
@@ -1611,6 +2151,8 @@ TURBO = "turbo.py"
 TURBO_MAIN_ONLY = ("Turbo (gauntlet/tools/turbo.py) is run by the main agent only: `run` hands the code to another "
                    "vendor, with the owner's yes that is given to the main agent, and `probe` starts that vendor's CLI. "
                    "The {} reads the script and the results of a run; say what you need in your report instead.")
+TURBO_DAILY_DISABLED = ("Turbo (gauntlet/tools/turbo.py) is disabled in daily mode: there are no external routes in "
+                        "daily - cross-vendor review is run by the owner on the PR.")
 PYTHON_PROGRAM = re.compile(r"^(?:python|pypy)[\d.]*$")
 # inline code that can start the script without naming its file: an import of the module, its name as a string
 TURBO_IN_CODE = re.compile(r"""\b(?:import|from)\s+(?:[\w.]+\.)?turbo\b|['"](?:[\w.]+\.)?turbo['"]""")
@@ -1619,7 +2161,8 @@ VENDOR_CLIS = frozenset({"grok", "codex", "agy", "kimi", "qwen"})
 VENDOR_CLI_MAIN_ONLY = ("`{}` is the CLI of another vendor: the external route hands the code to that vendor, and only "
                         "the main agent takes it, by the owner's decision (gauntlet/subagents.md, section 5). The {} does "
                         "not start it; say what you need in your report instead.")
-CLI_LOOKUP = re.compile(r"(?:^|[\s;&|(])command\s+-[A-Za-z]*[vV]")       # `command -v grok` looks the program up
+VENDOR_CLI_DAILY_DISABLED = ("`{}` is the CLI of another vendor: external routes are disabled in daily mode - "
+                             "cross-vendor review is run by the owner on the PR.")
 
 
 def python_target(args):
@@ -1673,19 +2216,122 @@ def turbo_started(words, segment="", raw=None):
     return kind == "script" and os.path.basename(name) == TURBO
 
 
+RISK_MAP = "risk_map.py"
+RISK_BASELINE_OWNER = ("`risk_map.py --baseline` and `--baseline-prune` rewrite gauntlet/config/risk-baseline.txt, "
+                       "the owner's baseline of the old code (gauntlet/risks.md): the owner runs them, in a terminal "
+                       "or with GAUNTLET_GUARD=off. List the entries to add or drop in your report instead.")
+# inline code that can run the script without naming its file: an import of the module, its name as a string
+RISK_MAP_IN_CODE = re.compile(r"""\b(?:import|from)\s+(?:[\w.]+\.)?risk_map\b|['"](?:[\w.]+\.)?risk_map['"]""")
+
+
+def risk_baseline_started(words, segment="", raw=None):
+    """The command runs gauntlet/tools/risk_map.py with --baseline or --baseline-prune, which rewrite the owner's file -
+    every role is refused: the script as the program itself, as the script of a Python interpreter or as its module, behind any
+    wrapper, read like turbo_started. Inline code that names the script or imports the module and holds the word
+    baseline counts whole, and so does the script behind xargs. The other modes of the script only read, and write
+    under build/ (risk_map_write_violation). An option the guard does not see as written - in a variable, from a
+    file - is the known limit of this reading (gauntlet/README.md, section 9)."""
+    if not words:
+        return False
+    program = os.path.basename(words[0])
+    if program in SHELLS:
+        return False
+    kind, name = (python_target(words[1:]) if PYTHON_PROGRAM.match(program) else None) or ("", "")
+    if inline_code(words) or kind == "code":
+        text = raw if raw is not None else segment
+        return (mentions(text, RISK_MAP) or RISK_MAP_IN_CODE.search(text) is not None) and "baseline" in text
+    # behind xargs the arguments come from the pipeline: the guard does not see them, and --baseline may be one
+    owner = "--baseline" in words or "--baseline-prune" in words
+    return risk_map_runs(program, kind, name) and (owner or XARGS.search(segment) is not None)
+
+
+def risk_map_runs(program, kind, name):
+    """The words run risk_map.py: the script as the program itself, as the script of a Python interpreter or as its
+    module (-m gauntlet.tools.risk_map, -m risk_map)."""
+    return program == RISK_MAP or (kind == "module" and (name == "risk_map" or name.endswith(".risk_map"))) or \
+        (kind == "script" and os.path.basename(name) == RISK_MAP)
+
+
+RISK_MAP_WRITES = ("--out", "--report", "--declarations")
+RISK_MAP_OUTSIDE_BUILD = ("`risk_map.py {}` writes {}, outside {}/ of its build: the script writes the map, the "
+                          "census table and the probe scope under build/ of the build only (gauntlet/risks.md, "
+                          "\"Ограничения\"). Name a path under it, or leave the option out.")
+RISK_MAP_UNSEEN_WRITE = ("`risk_map.py {}` writes a path the guard does not see ({}): the script writes under build/ of "
+                         "the build only (gauntlet/risks.md, \"Ограничения\").")
+RISK_MAP_INLINE_WRITE = ("Inline code that runs risk_map.py with --out, --report or --declarations: the guard does not "
+                         "see where it writes. Run the script itself with a path under build/ of the build "
+                         "(gauntlet/risks.md, \"Ограничения\").")
+
+
+def long_option_values(words, names):
+    """(option, value) of the long options names among words, spelled `--out path` or `--out=path`."""
+    found = []
+    for i, word in enumerate(words):
+        for name in names:
+            if word == name and i + 1 < len(words):
+                found.append((name, words[i + 1]))
+            elif word.startswith(name + "="):
+                found.append((name, word[len(name) + 1:]))
+    return found
+
+
+def risk_map_write_violation(words, segment, raw, cwd, ctx):
+    """risk_map.py with --out, --report or --declarations outside build/ of its build is refused to every role, as the
+    script refuses it itself: the path as the system resolves it, links included, from the directory the command runs
+    in - each candidate after a cd the guard could not follow. The build is the --module directory under the project,
+    else that directory. A path or a module from a variable or a substitution is refused, and so is inline code that
+    runs the script with one of the options: the guard does not see where it writes."""
+    if not words:
+        return None
+    program = os.path.basename(words[0])
+    if program in SHELLS:
+        return None
+    kind, name = (python_target(words[1:]) if PYTHON_PROGRAM.match(program) else None) or ("", "")
+    if inline_code(words) or kind == "code":
+        text = raw if raw is not None else segment
+        runs = mentions(text, RISK_MAP) or RISK_MAP_IN_CODE.search(text) is not None
+        return RISK_MAP_INLINE_WRITE if runs and any(option in text for option in RISK_MAP_WRITES) else None
+    if not risk_map_runs(program, kind, name):
+        return None
+    modules = [expand(value, cwd, ctx.project) for _, value in long_option_values(words, ("--module",))]
+    for option, value in long_option_values(words, RISK_MAP_WRITES):
+        path = expand(value, cwd, ctx.project)
+        if unresolvable(path) or (modules and unresolvable(modules[-1])):
+            unseen = value if unresolvable(path) else "--module " + modules[-1]
+            return RISK_MAP_UNSEEN_WRITE.format(option, with_backticks(unseen)) + " " + UNRESOLVED_PATH_HINT
+        for where in candidates(cwd, ctx.project):
+            build = os.path.join(ctx.project, modules[-1].strip().strip("/")) if modules else where
+            top = os.path.join(os.path.realpath(build), "build")
+            if not os.path.realpath(os.path.join(where, path)).startswith(top + os.sep):
+                shown = relative(os.path.join(where, path), ctx.project) or os.path.realpath(os.path.join(where, path))
+                return RISK_MAP_OUTSIDE_BUILD.format(option, with_backticks(shown),
+                                                     relative(top, ctx.project) or top)
+    return None
+
+
+def looks_up(piece):
+    """True when the simple command only looks a program up: `command -v name`, `command -V name`. The options of
+    the wrapper `command` itself say so, as words_of reads them - in one word or apart, in any order (`-pv`, `-p -v`,
+    `-vp`), up to `--`. The same text anywhere else in the simple command - in an argument, in the value of an
+    assignment - is no lookup: `A=" command -v" command cp a b` runs cp."""
+    seen = []
+    words_of(piece, seen)
+    return LOOKS_UP in seen
+
+
 def vendor_cli(words, segment=""):
     """The CLI of another vendor that the command starts (grok, codex, agy, kimi, qwen - by the name of the program,
-    behind any wrapper and any path), or None. `command -v grok` only looks the program up; `which grok`, `ls`, `grep`
-    and a text that names a CLI start nothing."""
+    behind any wrapper and any path), or None. `command -v grok` only looks the program up (looks_up); `which grok`,
+    `ls`, `grep` and a text that names a CLI start nothing."""
     if not words:
         return None
     name = os.path.basename(words[0]).lower()
-    return name if name in VENDOR_CLIS and not CLI_LOOKUP.search(segment) else None
+    return name if name in VENDOR_CLIS and not looks_up(segment) else None
 
 
 def unexpanded_reason(agent, word):
     return (f"The {agent} is read-only: outside the project it writes only where the guard reads the path as written, "
-            f"and {word} holds a variable, a substitution or ~ whose value the same line may set. Write the full path "
+            f"and {with_backticks(word)} holds a variable, a substitution or ~ whose value the same line may set. Write the full path "
             f"(/tmp/notes.txt, <clone>/src/...) or ./name after cd; else report findings instead.")
 
 
@@ -1699,11 +2345,11 @@ def redirect_targets(segment, cwd, project):
     `{fd}>&...`) no word is a file; `>&word` and `1>&word` write the file `word`, a variable as well."""
     targets = []
     for m in REDIRECT.finditer(segment):
-        word = HERE_WORD.match(segment, m.end()).group(1)
+        word = here_word(segment, m.end())[0]
         if not word:
             continue                            # >(...) is a process substitution, judged as the code it runs
         try:
-            target = "".join(shlex.split(word))
+            target = "".join(shell_words(word))
         except ValueError:
             target = word
         target = expand(target, cwd, project)
@@ -1752,21 +2398,25 @@ def shell_payloads(words):
     return []
 
 
-def nested_violation(agent, command, ctx, cwd):
+def nested_violation(agent, command, ctx, cwd, agy=False, whole=None, line=None, again=False, handed=False):
     """The path and role rules inside code that runs within the command: the payload of another shell, a program
     fed to a shell or an interpreter through a pipe, a here-string or a heredoc, and the bodies of command
     substitutions. `bash -lc 'rm -rf gauntlet'`, `echo 'rm -rf gauntlet' | sh`, `bash <<EOF ... EOF` and
     `echo "$(rm -rf gauntlet)"` write exactly like the bare command does - and `bash -lc 'cat gauntlet/README.md'`
-    reads exactly like the bare command does."""
+    reads exactly like the bare command does. A payload and a program on stdin are code that is read once more
+    (made_name); the body of a substitution is read where it stands, as the code around it is."""
     end = []
     for segment, words, at in walk(split_shell(command), cwd, ctx.project, end):
         for code in shell_payloads(words) + stdin_programs(segment):
-            reason = command_violation(agent, code, ctx, at)
+            reason = command_violation(agent, code, ctx, at, agy=agy, whole=whole, line=line, again=True, handed=handed)
             if reason:
                 return reason
-    for code in piped_shell_code(command) + command_substitutions(command):
+    codes = [(code, True) for code in piped_shell_code(command)] + [(code, again) for code in command_substitutions(command)]
+    for code, read_again in codes:
         if code.strip() and code != command:
-            reason = command_violation(agent, code, ctx, end[0])
+            # what the body of a substitution prints is the words of the command it stands in: handed on
+            reason = command_violation(agent, code, ctx, end[0], agy=agy, whole=whole, line=line, again=read_again,
+                                       handed=True)
             if reason:
                 return reason
     return None
@@ -1775,23 +2425,33 @@ def nested_violation(agent, command, ctx, cwd):
 # ----------------------------------------------------------------------------- reading the command line
 
 HEREDOCS = {}                               # the here-string word that stands for a heredoc -> (body, expanded)
+TICKED = {}                                 # the $( ... ) the reader wrote for a backtick substitution -> as written
 HEREDOC_REF = "__GAUNTLET_HEREDOC_%d__"
-HEREDOC = re.compile(r"""<<(-?)[ \t]*((?:'[^']*'|"[^"]*"|\\.|[^\s;&|()<>'"\\])+)""")
-SHELL_WORD = r"""(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s;&|()<>'"\\])+"""
-HERE_WORD = re.compile(r"[ \t]*(" + SHELL_WORD + r")?")
-REDIRECTION = re.compile(r"[<>]{1,2}[|&]?[ \t]*(?:" + SHELL_WORD + r"|-)?")
+WORD_ENDS = ";&|()<>"                       # with a blank: what ends a word outside quotes
 RAW_WORD = re.compile(r"[^\s;&|()<>`]+")
 WORD_BREAK = " \t\n;&|()<>`"
 COMMAND_STARTERS = {"then", "do", "else", "elif", "if", "while", "until", "!", "time", "{"}
 READ_AS_ONE = COMMAND_STARTERS | {"case", "esac", "in"}
 
 
-class Frame:
-    """One level of the syntax being read: the command line, $( ... ), ` ... `, ( ... ), a double-quoted
-    string, or the body of a heredoc the shell expands."""
+class Loose(Exception):
+    """In the body of a backtick substitution a quote or a parenthesis does not close: .at is where it stands."""
 
-    def __init__(self, kind, arith=False):
+    def __init__(self, at):
+        super().__init__(at)
+        self.at = at
+
+
+class Frame:
+    """One level of the syntax being read: the command line, $( ... ), ( ... ), a double-quoted string, a
+    ${ ... }, a $[ ... ] or a $(( ... )) inside one ("brace", "bracket", "expr"), or the body of a heredoc the
+    shell expands. (The body of a backtick substitution is read as a command line of its own, backticks_read.)"""
+
+    def __init__(self, kind, arith=False, at=0, strict=False, mark=None):
         self.kind, self.arith = kind, arith     # arith: inside (( ... )), where << is a shift
+        self.at = at                            # where the character that opens it stands in the text
+        self.strict = strict                    # a parenthesis in it is read differently by bash and zsh
+        self.mark = mark                        # where what it opens with stands in the text read so far
         self.pending = []                       # heredocs whose bodies start after the next newline
         self.cases = []                         # open case statements, each "head", "pattern" or "body"
         self.fresh = True                       # no word of the current simple command has been read yet
@@ -1807,29 +2467,146 @@ def shell_code(command, kind="top"):
         is what the command reads on stdin - data for cat, a program for bash or python3 - and never a part
         of this command line, whatever quotes, `#` or `<<` it contains;
       - a case pattern is written `(: a b)`, an inert subshell, so that its closing parenthesis pairs with an
-        opening one and is not taken for the end of a subshell or of $( ... ).
+        opening one and is not taken for the end of a subshell or of $( ... );
+      - a backtick substitution is the `$( ... )` that runs the same commands (backticks_read): its body ends at
+        the next backtick whatever quotes it holds, and the rules below pair the quotes of a $( ... ) by its
+        parentheses.
+    Inside a double-quoted string `${ ... }`, `$[ ... ]` and `$(( ... ))` are contexts of their own: a `"` in a
+    ${ ... } opens a string that ends inside it. What bash and zsh read differently there - a quote that bash pairs
+    and zsh takes for a character - is no command line the guard can read: Unreadable.
     Reading its own output changes nothing. If the reader fails, the rules judge the raw text."""
     try:
         return read_shell(command, kind)
+    except Unreadable:
+        raise
     except Exception:
         return command
+
+
+BOTH_WAYS = ('a quote or a parenthesis inside "${ ... }", "$[ ... ]" or "$(( ... ))" in double quotes, which bash and '
+             'zsh read differently')
+UNPAIRED = "a double-quoted string whose end the guard cannot tell"
+STRING_LIKE = ("dq", "here", "brace", "bracket", "expr")      # no command line: text, and the contexts it holds
+STRING_CLOSES = {"brace": "}", "bracket": "]", "expr": ")"}
+STRING_NESTS = {"bracket": "[", "expr": "("}                  # a subscript, a group of an expression: they pair
+LOOSE_LIMIT = 64
+
+
+def with_backticks(word):
+    """A word of the command as a refusal names it - as it is written: a backtick substitution, which the reader
+    wrote as $( ... ), in its backticks."""
+    for read in sorted(TICKED, key=len, reverse=True):
+        word = word.replace(read, TICKED[read])
+    return word
+
+
+def paired_quote(text, i, close):
+    """The quote at i stands inside a ${ ... } or a $[ ... ] of a double-quoted string, which ends with `close`:
+    bash pairs it with the next quote of its kind, zsh takes it for a character. The index just past the pair where
+    both read the same - nothing between the two quotes means anything to either shell; i + 1 where the quote has
+    no pair, a character for both. Anything else is Unreadable.
+    Between the single quotes of a ${ ... } a backslash before `n`, `t` or `r` means nothing either: no reading of
+    it ends a string, and what a `$'...'` makes of it is a character no shell expands (`"${PATH//:/$'\\n'}"`). Any
+    other backslash stays Unreadable: what an escape of a `$'...'` gives is not the same text to the two shells."""
+    end = text.find(text[i], i + 1)
+    if end < 0:
+        return i + 1
+    between = text[i + 1:end]
+    if text[i] == "'" and close == "}":
+        between = re.sub(r"\\[ntr]", "", between)
+    if re.search("[\\\\\"'$`\x01\x02" + re.escape(close) + "]", between):
+        raise Unreadable(BOTH_WAYS)
+    return end + 1
+
+
+def backticks_read(body, quoted):
+    """A backtick substitution as the `$( ... )` that runs the same commands. `body` is what stands between the
+    backticks: the shell takes one level of backslashes off it - before a backtick, a `$` and a backslash, inside
+    double quotes (quoted) before a `"` as well - and reads the rest as a command line of its own, which ends
+    where the body ends, whatever it opens. A quote or a parenthesis that does not close in the body is read as a
+    character: the shell runs nothing of the command it stands in, the guard reads the words of that command."""
+    text = re.sub(r'\\([`$\\"])' if quoted else r"\\([`$\\])", r"\1", body)
+    for _ in range(LOOSE_LIMIT):
+        try:
+            code = read_shell(text, "tick", True)
+            break
+        except Loose as loose:
+            text = text[:loose.at] + "\\" + text[loose.at:]
+    else:
+        raise Unreadable("a backtick substitution that closes none of the quotes and parentheses it opens")
+    if (len(code) - len(code.rstrip("\\"))) % 2:
+        code += "\\"                            # a backslash that ends the body is a character
+    return "$(" + (" " if code.startswith("(") else "") + code + ")"     # `$((` would open an expression
+
+
+def word_end(text, i):
+    """Index just past the word of the shell that starts at i: quoted strings, escaped characters and whatever
+    else ends no word, joined. A quote that never closes ends the word before it."""
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            if i + 1 >= n or text[i + 1] == "\n":
+                break
+            i += 2
+        elif c == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                break
+            i = end + 1
+        elif c == '"':
+            end = string_end(text, i)
+            if end > n:
+                break
+            i = end
+        elif c in WORD_ENDS or c.isspace():
+            break
+        else:
+            i += 1
+    return i
+
+
+def here_word(text, i):
+    """(the word that follows the blanks at i, or None; the index just past it)."""
+    while text[i:i + 1] in (" ", "\t"):
+        i += 1
+    end = word_end(text, i)
+    return (text[i:end] or None), end
+
+
+def redirection_end(text, i):
+    """Index just past the redirection whose operator starts at i - `>`, `>>`, `<`, `<<`, `<>`, each with `|` or `&`
+    - and the word it takes."""
+    i += 2 if text[i + 1:i + 2] in ("<", ">") else 1
+    if text[i:i + 1] in ("|", "&"):
+        i += 1
+    return here_word(text, i)[1]
+
+
+def heredoc_at(command, i):
+    """(the tabs of the body are stripped, the word of the delimiter, the index just past it) for the `<<` at i;
+    None when no word follows."""
+    strip = command.startswith("-", i + 2)
+    word, end = here_word(command, i + 2 + strip)
+    if word is None and strip:
+        strip, (word, end) = False, here_word(command, i + 2)       # `<<-` and nothing else: the delimiter is `-`
+    return None if word is None else (strip, word, end)
 
 
 def arithmetic_at(command, i):
     """True when the `((` at i opens an arithmetic expression: its inner parenthesis closes right before the
     outer one. `((a); b)` is two subshells, and what stands in them are commands."""
-    depth, quote, k, n = 0, None, i + 1, len(command)
+    depth, k, n = 0, i + 1, len(command)
     while k < n:
         c = command[k]
-        if quote:
-            if c == "\\" and quote == '"':
-                k += 1
-            elif c == quote:
-                quote = None
-        elif c == "\\":
+        if c == "\\":
             k += 1
-        elif c in "'\"":
-            quote = c
+        elif c == "'":
+            k = command.find("'", k + 1)
+            if k < 0:
+                return False
+        elif c == '"':
+            k = string_end(command, k) - 1
         elif c == "(":
             depth += 1
         elif c == ")":
@@ -1840,11 +2617,23 @@ def arithmetic_at(command, i):
     return False
 
 
-def read_shell(command, kind):
+def read_shell(command, kind, bounded=False):
+    """bounded: the text is the body of a backtick substitution - what does not close in it raises Loose."""
     out, frames, i, n = [], [Frame(kind)], 0, len(command)
 
     def reader():                               # whose parser takes the heredoc bodies: the line, $( ) or ` `
         return next(f for f in reversed(frames) if f.kind in ("top", "here", "subst", "tick"))
+
+    def backticks(i, quoted):                   # the backtick substitution at i goes to out: the index past it
+        end = backtick_end(command, i + 1)
+        if end > n:
+            if bounded:
+                raise Loose(i)
+            out.append("`")                     # never closed: a character
+            return i + 1
+        out.append(backticks_read(command[i + 1:end - 1], quoted))
+        TICKED[out[-1]] = command[i:end]
+        return end
 
     def close(k):                               # frames[k:] end here; unread heredocs pass to the enclosing reader
         pending = [h for frame in frames[k:] for h in frame.pending]
@@ -1861,22 +2650,48 @@ def read_shell(command, kind):
         prev = out[-1][-1] if out else "\n"
         if two == "\\\n":                        # a line continuation (single-quoted text is copied whole below)
             i += 2
-        elif f.kind in ("dq", "here"):
+        elif f.kind in STRING_LIKE:
+            inside = STRING_CLOSES.get(f.kind)  # what ends the ${ ... }, $[ ... ] or $(( ... )) being read
             if c == "\\":
                 out.append(two)
                 i += 2
-            elif c == '"' and f.kind == "dq":
+            elif c == '"' and f.kind == "dq" or inside and c == inside:
                 out.append(c)
                 frames.pop()
                 i += 1
+                if f.mark is not None:          # what was read has to be what the rules below read (string_parts)
+                    text = "".join(out[f.mark:])
+                    if f.kind == "dq" and string_end(text, 0) != len(text) or f.kind == "expr" and not (
+                            arithmetic_at(text, 1) and substitution_end(text, 2) == len(text)):
+                        raise Unreadable(UNPAIRED)
+            elif c == '"' and f.kind == "brace":        # a string of its own: it ends inside the ${ ... }
+                out.append(c)
+                frames.append(Frame("dq", at=i))
+                i += 1
+            elif inside and c in "'\"":
+                end = paired_quote(command, i, inside)
+                out.append(command[i:end])
+                i = end
+            elif c == STRING_NESTS.get(f.kind):
+                out.append(c)
+                frames.append(Frame(f.kind, at=i, strict=f.strict))
+                i += 1
+            elif c in "()" and f.strict:
+                raise Unreadable(BOTH_WAYS)
+            elif two == "$(" and f.kind != "here" and command.startswith("(", i + 2) and arithmetic_at(command, i + 1):
+                out.append(two)                 # an arithmetic expansion: no command line, an expression
+                frames.append(Frame("expr", at=i + 1, strict=True, mark=len(out) - 1))
+                i += 2
             elif two == "$(":
                 out.append(two)
                 i += 2
-                frames.append(Frame("subst", command.startswith("(", i) and arithmetic_at(command, i - 1)))
+                frames.append(Frame("subst", command.startswith("(", i) and arithmetic_at(command, i - 1), i - 1))
+            elif two in ("${", "$[") and f.kind != "here":
+                out.append(two)
+                frames.append(Frame("brace" if two == "${" else "bracket", at=i + 1, strict=two == "$[" or f.strict))
+                i += 2
             elif c == "`":
-                out.append(c)
-                i += 1
-                frames.append(Frame("tick"))
+                i = backticks(i, f.kind != "here")
             else:
                 out.append(c)
                 i += 1
@@ -1909,6 +2724,8 @@ def read_shell(command, kind):
             begin_word(f)
         elif c == "'":
             end = command.find("'", i + 1)
+            if end < 0 and bounded:
+                raise Loose(i)
             end = n if end < 0 else end + 1
             out.append(command[i:end])
             i = end
@@ -1916,6 +2733,8 @@ def read_shell(command, kind):
         elif two == "$'":                      # ANSI-C string: the word bash makes of it, in plain quotes
             end = ansi_c_end(command, i + 2)
             if end > n:                        # never closed: bash runs nothing, the text stays as written
+                if bounded:
+                    raise Loose(i + 1)
                 out.append(command[i:])
                 end = n
             else:
@@ -1926,25 +2745,20 @@ def read_shell(command, kind):
             out.append('"')
             i += 2 if c == "$" else 1
             begin_word(f)
-            frames.append(Frame("dq"))
+            frames.append(Frame("dq", at=i - 1, mark=len(out) - 1))
         elif two == "$(":
             out.append(two)
             i += 2
             begin_word(f)
-            frames.append(Frame("subst", command.startswith("(", i) and arithmetic_at(command, i - 1)))
+            frames.append(Frame("subst", command.startswith("(", i) and arithmetic_at(command, i - 1), i - 1))
         elif c == "`":
-            out.append(c)
-            i += 1
-            opened = next(k for k in range(len(frames) - 1, -1, -1) if frames[k].kind != "paren")
-            if frames[opened].kind == "tick":
-                close(opened)
-            else:
-                begin_word(f)
-                frames.append(Frame("tick"))
+            i = backticks(i, False)
+            begin_word(f)
         elif c == "(":
             out.append(c)
             i += 1
-            frames.append(Frame("paren", f.arith or (f.fresh and command.startswith("(", i) and arithmetic_at(command, i - 1))))
+            arithmetic = f.arith or (f.fresh and command.startswith("(", i) and arithmetic_at(command, i - 1))
+            frames.append(Frame("paren", arithmetic, i - 1))
         elif c == ")":
             out.append(c)
             i += 1
@@ -1964,17 +2778,18 @@ def read_shell(command, kind):
                 i = read_heredocs(command, i, pending)
                 del pending[:]
         elif two == "<<" and not f.arith:
-            m = None if command.startswith("<<<", i) else HEREDOC.match(command, i)
-            if m is None:
+            heredoc = None if command.startswith("<<<", i) else heredoc_at(command, i)
+            if heredoc is None:
                 out.append("<<<" if command.startswith("<<<", i) else two)
                 i += 3 if command.startswith("<<<", i) else 2
             else:
-                delimiter = "".join(shlex.split(m.group(2)))
+                strip_tabs, word, end = heredoc
+                delimiter = "".join(shell_words(word))
                 ref = HEREDOC_REF % len(HEREDOCS)
-                HEREDOCS[ref] = ("", not re.search(r"['\"\\]", m.group(2)))
-                reader().pending.append((ref, delimiter, bool(m.group(1))))
+                HEREDOCS[ref] = ("", not re.search(r"['\"\\]", word))
+                reader().pending.append((ref, delimiter, strip_tabs))
                 out.append(" <<< " + ref + " ")
-                i = m.end()
+                i = end
         elif c in ";&|":
             if f.cases and f.cases[-1] == "body" and c == ";" and command[i + 1:i + 2] in (";", "&"):
                 end = i + 2 + (command[i + 2:i + 3] == "&")
@@ -2005,6 +2820,8 @@ def read_shell(command, kind):
             step = len(word) if word in READ_AS_ONE else 1
             out.append(command[i:i + step])
             i += step
+    if bounded and len(frames) > 1:
+        raise Loose(frames[1].at)
     return "".join(out)
 
 
@@ -2025,6 +2842,9 @@ def read_heredocs(command, i, pending):
     return i
 
 
+NAMED_FD = re.compile(r"(?<![^ \t])\{[A-Za-z_]\w*\}$")
+
+
 def here_strings(segment):
     """(the arguments of the segment, [(text, expanded by the shell)]): the segment without its redirections and
     here-strings. `2>&1`, `>/dev/null`, `<file` say where the command reads and writes and `<<< word` is what it
@@ -2032,32 +2852,32 @@ def here_strings(segment):
     (What a redirection writes is judged separately, by redirect_targets.)"""
     if "<" not in segment and ">" not in segment:
         return segment, []
-    out, texts, quote, i, n = [], [], None, 0, len(segment)
+    out, texts, i, n = [], [], 0, len(segment)
     while i < n:
         c = segment[i]
-        if c == "\\" and quote != "'":
-            out.append(segment[i:i + 2])
-            i += 2
-            continue
-        if quote:
-            quote = None if c == quote else quote
+        end = None
+        if c == "\\":
+            end = i + 2
         elif segment.startswith("$'", i):
-            end = min(ansi_c_end(segment, i + 2), n)
+            end = ansi_c_end(segment, i + 2)
+        elif c == "'":
+            end = segment.find("'", i + 1) + 1 or n     # a quote that never closes holds the rest
+        elif c == '"':
+            end = string_end(segment, i)
+        if end is not None:
             out.append(segment[i:end])
             i = end
             continue
-        elif c in "'\"":
-            quote = c
-        elif segment.startswith("<<<", i):
-            m = HERE_WORD.match(segment, i + 3)
-            word = m.group(1) or ""
+        if segment.startswith("<<<", i):
+            word, end = here_word(segment, i + 3)
+            word = word or ""
             try:
-                text = "".join(shlex.split(word))
+                text = "".join(shell_words(word))
             except ValueError:
                 text = word
             texts.append(HEREDOCS.get(text, (text, False)))
             out.append(" ")
-            i = m.end()
+            i = end
             continue
         elif c in "<>" and segment[i + 1:i + 2] != "(":
             k = len(out)
@@ -2067,8 +2887,12 @@ def here_strings(segment):
                 del out[k:]                     # the file descriptor of 2>file
             elif out and out[-1] == "&":
                 out.pop()                       # &>file
+            else:
+                named = NAMED_FD.search("".join(out))
+                if named:
+                    out[:] = ["".join(out)[:named.start()]]     # {fd}>file: the variable that takes the descriptor
             out.append(" ")
-            i = REDIRECTION.match(segment, i).end()
+            i = redirection_end(segment, i)
             continue
         out.append(c)
         i += 1
@@ -2130,18 +2954,19 @@ def unresolvable(segment):
     return "$" in segment or "`" in segment
 
 
+KNOWN_VARIABLE = re.compile(r"\$\{(CLAUDE_PROJECT_DIR|PWD)\}|\$(CLAUDE_PROJECT_DIR|PWD)(?!\w)")
+
+
 def expand(token, cwd, project):
-    """The few variables whose value the hook knows; anything else stays literal and triggers text matching."""
+    """The few variables whose value the hook knows; anything else stays literal and triggers text matching -
+    $PWDX and $CLAUDE_PROJECT_DIR_OLD are other variables."""
     token = token.strip("'\"")
-    for var in ("${CLAUDE_PROJECT_DIR}", "$CLAUDE_PROJECT_DIR"):
-        token = token.replace(var, project)
-    for var in ("${PWD}", "$PWD"):
-        token = token.replace(var, cwd)
+    token = KNOWN_VARIABLE.sub(lambda m: str(cwd) if "PWD" in m.group(0) else project, token)
     return os.path.expanduser(token)
 
 
-def write_violation(agent, target, cwd, ctx, protected, read_only, scope, what):
-    target = expand(target, cwd, ctx.project)
+def write_violation(agent, target, cwd, ctx, protected, read_only, scope, what, creating=True):
+    target, what = expand(target, cwd, ctx.project), with_backticks(what)
     reason = user_config_reason(target, candidates(cwd, ctx.project))
     if reason:
         return reason
@@ -2161,9 +2986,372 @@ def write_violation(agent, target, cwd, ctx, protected, read_only, scope, what):
         hit = next((p for p in protected if is_under(rel, (p,)) or contains(rel, (p,))), None)
         if hit:
             return protected_reason(agent, hit, ctx)
+    if ctx.profile == "daily" and creating:
+        for rel in rels:
+            if is_new_feature(rel, ctx):
+                return daily_new_feature_reason(rel)
     if scope and not any(is_under(rel, scope) or rel == "." for rel in rels):
-        return f"The {agent} may only change files under {', '.join(scope)} ({what} touches {rels[0]})."
+        hint = (" " + UNRESOLVED_PATH_HINT) if unresolvable(target) else ""
+        return f"The {agent} may only change files under {', '.join(scope)} ({what} touches {rels[0]}).{hint}"
     return None
+
+
+INLINE_CODE_HINT = (
+    "inline code is judged by its whole text: a protected path or name anywhere in it is a refusal, whatever it "
+    "really writes. To read, use the file read or search tool (or `cat`, `rg`, `sed -n`); to write a file outside "
+    "the protected paths, use the file write or edit tool."
+)
+UNRESOLVED_PATH_HINT = "the written path comes from a variable or a substitution: spell the path out."
+MADE_COMMAND_REASON = "This command is refused for every role: the guard cannot read {} as the name of a command."
+MADE_COMMAND_HINT = ("the name of this command comes from a variable, a substitution, a brace expansion or a pattern, so "
+                     "the guard cannot tell what it runs: spell the command out.")
+ASSIGNMENT_WORD = re.compile(r"\w+(?:\[[^\]]*\])?\+?=")       # X=..., X+=..., arr[0]=...: a value, no command
+FIND_RUNS = ("-exec", "-execdir", "-ok", "-okdir")           # the word after it is the command find runs
+
+
+class Expression(str):
+    """The body of $(( ... )): an arithmetic expression, where a variable is a number and no command word."""
+
+
+def command_words(piece, seen=None):
+    """The words of a simple command from its command word on, as they are written: after what words_of passes
+    (wrappers, keywords, X=... assignments; redirections are no words), the other assignments (arr[0]=..., X+=...)
+    and `eval`. eval runs its operands, joined, as one line of code, and the command word is the first word of that
+    line: `cp` in `eval cp a b`, `ls` in `eval 'ls *.md'`, `$TOOL` in `eval "$TOOL a b"`. [] when the piece has no
+    command word. `command -v name` and `command -V name` look the name up and run nothing: their command word is
+    `command` - where the options of `command` itself say so (LOOKS_UP), not where the piece holds that text. seen,
+    when given, collects what words_of took off, and SPLIT_AGAIN for the code of eval."""
+    wrappers = [] if seen is None else seen
+    words = words_of(piece, wrappers)
+    while words and (ASSIGNMENT_WORD.match(words[0]) or words[0] == "eval"):
+        if words[0] == "eval":
+            wrappers.append(SPLIT_AGAIN)        # its operands are joined and split into words once more
+        # the wrappers and keywords that follow are taken off as well
+        words = words_of(" ".join(words[1:]) if words[0] == "eval" else shlex.join(words[1:]), wrappers)
+    return ["command"] if LOOKS_UP in wrappers else words
+
+
+QUOTED_MARK = str.maketrans("$`", "\x01\x02")       # a $ and a backtick that stand inside quotes, in a word as written
+# ... and the characters that are literal there and make a name or a pattern outside: parentheses, &, brackets,
+# braces, * and ?
+LITERAL_MARK = str.maketrans("$`()&[]{}*?", "\x01\x02\x03\x04\x05\x06\x07\x08\x0e\x0f\x10")
+UNMARK = str.maketrans("\x01\x02\x03\x04\x05\x06\x07\x08\x0e\x0f\x10", "$`()&[]{}*?")
+PLAIN_VARIABLE = re.compile(r"\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*)")       # what follows the $ of ${NAME} and of $NAME
+ENVIRONMENT_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
+SHELL_SET = re.compile(r"REPLY|MAPFILE|OPTARG|OLDPWD|DIRSTACK|BASH_\w+")     # the shell gives them a value as it runs the line
+WRITTEN_PATH = re.compile(r"(?:[\w.+@~ -]*/)+[\w.+@~ -]+")    # what follows the directory: the name, written out
+VARIABLE_NAME = re.compile(r"[A-Za-z_]\w*")
+PLAIN_USE = re.compile(r"\$\{[A-Za-z_]\w*\}|\$[A-Za-z_]\w*")       # the value of a variable, nothing else
+PRINTS = frozenset({"echo", "printf", "printenv"})            # they print their arguments and give nothing a value
+# what may give a command another meaning than its name has, written in the line itself: a function, an alias (also
+# through the tables of zsh and bash: functions, aliases, BASH_ALIASES), a builtin that is loaded, code that is read
+# once more. (Code from a file may give a variable a value with or without these commands.)
+REDEFINES = re.compile(r"\(\s*\)|(?i:function|alias)|(?<![\w./-])(?:eval|source|autoload|enable|zmodload)(?![\w./=-])")
+# the operators after NAME in "${NAME...}" with which the expansion is one word in bash and in zsh: a default, an
+# assignment, an alternative, an error (with and without the colon), a part taken off, a replacement, a substring
+# from a number. Not among them: a subscript, a modifier of zsh (:h, :s/a/b/) and what gives several words even
+# inside double quotes (`${A:^B}` of zsh)
+ONE_WORD_OPERATOR = re.compile(r":?[-=+?]|[#%/]|:(?=[0-9])")
+
+
+def marked(text, literal=False):
+    """The text with the `$` and the backtick of its quoted strings marked (QUOTED_MARK), offset for offset:
+    shell_words takes the quotes off a word, and made_name has to know which of its expansions stood inside them.
+    literal: the parentheses, brackets, braces, `&`, `*` and `?` of the quoted strings are marked as well
+    (LITERAL_MARK) - inside quotes they are characters of a name. Not for code that is read once more: there the
+    quoted `{` of `eval 'f() { ...; }'` is a word of the shell.
+    Of what a double-quoted string holds - a substitution, a ${ ... } - the character that opens it is marked, and
+    the rest stays as it is written: that is a context of its own."""
+    table = LITERAL_MARK if literal else QUOTED_MARK
+    out, last = [], 0
+    for start, end, parts in quoted_spans(text):
+        out.append(text[last:start])
+        at = start
+        for _, a, b, _ in parts or ():
+            out.append(text[at:a + 1].translate(table) + text[a + 1:min(b, end)])
+            at = min(b, end)
+        out.append(text[at:end].translate(table))
+        last = end
+    out.append(text[last:])
+    return "".join(out)
+
+
+def line_sets(name, line):
+    """True when the command line may give the variable a value: its name stands in the line as a word that is no
+    use of the value - in an assignment or as an argument of a command, which may set it - or in an expansion
+    with an operator, which may assign. A line that is not known may. (The line comes without the arguments of the
+    commands that only print or look up, printed_apart.)"""
+    return line is None or re.search(r"(?<![\w$])(?<!\$\{)%s(?!\w)|\$\{%s(?![\w}])" % (name, name), line) is not None
+
+
+def printed_apart(command, before=""):
+    """The command line with the plain arguments of the commands that only print or look up written as blanks:
+    echo, printf without -v, printenv and the search programs (SEARCH_PROGRAMS, git grep). They give a variable no
+    value, so its name among their arguments is no sign that the line sets it (line_sets): `printenv JAVA_HOME`,
+    `echo "JAVA_HOME=$JAVA_HOME"`. An argument is plain when it holds no expansion but the value of a variable
+    (`${NAME:=x}` and `$(( NAME = 1 ))` assign wherever they stand), and no word before a redirection is
+    (`{NAME}>file` gives NAME a descriptor). The command is a simple command of a list: it stands at the start of
+    the line, after `;`, `&&`, `||`, `|`, `&` or a newline, at the start of `$( ... )` or of a subshell - not inside
+    an expression (`$(( echo, NAME = 1 ))`), an array (`A=(echo NAME)`) or after a `)`. The line stays as it is
+    written where the reader changes it (a comment, a heredoc, a backtick substitution) - the offsets would not be
+    those of the line - and where it, or the lines it is code of (before), may give one of these names another
+    meaning (REDEFINES)."""
+    try:
+        if REDEFINES.search(before) or REDEFINES.search(command) or shell_code(command) != command:
+            return command
+        return arguments_apart(command)
+    except (Unreadable, ValueError):
+        return command                          # the rules that follow say what cannot be read
+
+
+def arguments_apart(command):
+    """printed_apart for a command line the reader leaves as it is."""
+    neutral, out, last, opener = neutralised(command), list(command), 0, None
+    for m in [*separators(neutral), None]:
+        if m and not unescaped(neutral, m.start()):
+            continue
+        start, end, opened = last, m.start() if m else len(neutral), opener
+        if m:
+            last, opener = m.end(), m
+        if opened is not None:                  # what the simple command stands after
+            sign, at = opened.group(0), opened.start()
+            if sign == ")" or sign == "$(" and neutral.startswith("(", start):
+                continue
+            if sign == "(" and (neutral.startswith("(", start) or at and neutral[at - 1] not in " \t\n;&|"):
+                continue
+        words = words_of(neutral[start:end])
+        program = os.path.basename(words[0]) if words else ""
+        if not (program in PRINTS or program in SEARCH_PROGRAMS or program == "git" and git_subcommand(words[1:]) == "grep"):
+            continue
+        spans, i = [], start
+        while i < end:
+            if command[i].isspace() or command[i] in WORD_ENDS:
+                i += 1
+                continue
+            k = max(word_end(command, i), i + 1)
+            spans.append((i, min(k, end)))
+            i = k
+        texts = []
+        for a, b in spans:
+            try:
+                texts.append("".join(shell_words(command[a:b])))
+            except ValueError:
+                texts.append(command[a:b])
+        first = next((k for k, text in enumerate(texts) if os.path.basename(text) == program), None)
+        if first is None or program == "printf" and any(text.startswith("-v") for text in texts[first + 1:]):
+            continue
+        for a, b in spans[first + 1:]:
+            if command[b:b + 1] not in ("<", ">") and not re.search(r"[$`]", PLAIN_USE.sub("", command[a:b])):
+                out[a:b] = " " * (b - a)
+    return "".join(out)
+
+
+def one_word(text, i):
+    """The index just past the `${ ... }` whose `$` stands at i when the expansion, inside double quotes, gives one
+    word in bash and in zsh: `${NAME}`, or `${NAME<operator>...}` with an operator of ONE_WORD_OPERATOR - a default
+    (`:-`, `:=`, `:+`, `:?`), a part taken off (`#`, `%`, `:1`), a replacement (`/`). None for what may give several
+    words and for what the guard does not read: a positional parameter, a subscript, an indirection, a flag or a
+    modifier of zsh (`${=NAME}`, `${(s: :)NAME}`, `${NAME:^OTHER}`), an `@` anywhere in it - and an expansion
+    inside it that is no value of a variable, no substitution and no such `${ ... }` itself: zsh splits
+    `"${X:-$=Y}"` and `"${X:-${(z)Y}}"` into words."""
+    end, parts = string_rest(text, i + 2, "}")
+    name = VARIABLE_NAME.match(text, i + 2)
+    if end > len(text) or not name or "@" in text[i:end]:
+        return None
+    if name.end() == end - 1:
+        return end
+    if not ONE_WORD_OPERATOR.match(text, name.end()):
+        return None
+    judged = []                                 # what is judged on its own: a substitution, a ${ ... } read here
+
+    def held(parts):
+        for kind, a, b, inner in parts:
+            if kind in ("$(", "`"):
+                judged.append((a, b))
+            elif kind == "${" and one_word(text, a):
+                judged.append((a, b))
+            elif kind in ("${", "$[", "$(("):
+                return False
+            elif inner and not held(inner):
+                return False
+        return True
+
+    if not held(parts):
+        return None
+    for k in range(name.end(), end - 1):
+        if text[k] == "$" and not any(a <= k < b for a, b in judged) and not VARIABLE_NAME.match(text, k + 1):
+            return None
+    return end
+
+
+def made_name(word, line=None, again=False):
+    """True when the text of a command word is not the name of the program it runs: bash makes the name from a
+    variable or a substitution (`$TOOL`, `c$(printf p)`, `/bin/$TOOL`), from a brace expansion (`{cp,a,b}`, `c{p,}`)
+    or by matching a pattern (`/bin/c?`, `/bin/c[p]`, `/b*/cp`), zsh puts the path of a program in place of `=name` -
+    or find and xargs put a name in place of `{}`, whatever quotes it stands in. The commands `[` and `[[` are names.
+    The name is the last part of the path. Where it is written out and a variable or a substitution gives only the
+    directory before it - `$JAVA_HOME/bin/java`, `"$(git rev-parse --show-toplevel)"/gradlew` -, the word is the
+    program of that name, and the command is judged as it (contract 10.8). What gives the directory has to give
+    one word:
+      - a variable written `$NAME` or `${NAME}`. In double quotes its value is one word. Outside them bash splits
+        the value into words, and the first one is the command (`D='cp a dir'; $D/x` runs cp): there it has to be
+        a variable of the environment - a name in capital letters that the line does not set (line_sets) and that
+        the shell does not set itself (SHELL_SET);
+      - a substitution in double quotes. Outside them every shell splits what it prints, and the reader ends the
+        word where it starts;
+      - an expansion with an operator in double quotes that gives one word (one_word): `"${JAVA_HOME:-/usr}"`.
+    Any other expansion before the name (`${X:-dir}` outside quotes, `$1`, `"$@"`, `"${A[@]}"`, `"${!P@}"`) is
+    refused like a made name. Inside quotes parentheses, brackets, braces, `&`, `*` and `?` are characters of the
+    name: `"$HOME/JDK (LTS)/bin/java"`, `"./[LTS]/bin/java"`.
+    again: the word stands in code that is read once more - what eval and env -S run, the code handed to another
+    shell -, where the quotes of the line are gone by the time the code is split into words: a substitution is
+    refused there, and a variable in quotes counts as one outside them.
+    word: the command word as it is written, quotes removed, the `$` and the backtick that stood inside quotes
+    marked (marked). line: the command line as written, with every line it is a part of."""
+    if word in ("[", "[["):
+        return False
+    text = word.translate(UNMARK)
+    if "{}" in text:
+        return True                             # find and xargs put a name in its place, in quotes as well
+    quoted = [a != b and not again for a, b in zip(word, text)]     # the character stood inside quotes
+    plain, i, name_at = [], 0, 0                # plain: what no expansion gives; name_at: the end of the last expansion
+    while i < len(text):
+        c, one = text[i], quoted[i]
+        if text.startswith("$(", i) or c == "`":
+            end = substitution_end(text, i + 2) if c == "$" else backtick_end(text, i + 1)
+            if not one or end > len(text):
+                return True
+            i = name_at = end
+        elif c == "$":
+            m = PLAIN_VARIABLE.match(text, i + 1)
+            name = m and (m.group(1) or m.group(2))
+            end = one_word(text, i) if one and not name and text.startswith("{", i + 1) else None
+            if end:
+                i = name_at = end               # "${NAME:-dir}": one word, whatever stands after the operator
+                continue
+            if not name or not one and (not ENVIRONMENT_NAME.fullmatch(name) or SHELL_SET.fullmatch(name)
+                                        or line_sets(name, line)):
+                return True
+            i = name_at = m.end()
+        else:
+            if not one:                         # inside quotes ( ) & [ ] { } * ? are characters of the name
+                plain.append(c)
+            i += 1
+    plain = "".join(plain)
+    # after the last expansion the name is written out. A quoted character is one of the name - but not right after
+    # the expansion, where zsh reads a subscript or a modifier of it ("$D[1]/x", "$D:h/x")
+    tail = "".join("_" if quoted[k] and k > name_at else text[k] for k in range(name_at, len(text)))
+    if name_at and not WRITTEN_PATH.fullmatch(tail):
+        return True                             # no name is written out after what the expansion gives
+    return ("{" in plain or "*" in plain or "?" in plain or re.search(r"\[.*\]", plain) is not None
+            or re.match(r"=[^=\s]", text) is not None)
+
+
+def made_command_word(neutral, written=None, line=None, again=False):
+    """The first command word of the neutralised command line whose text is not the name of the program it runs
+    (made_name), as the guard reads it - `$TOOL x`, `"$X" x`, `${X:-cp} x`, `$(echo cp) x`, `` `echo cp` x ``,
+    `c$(printf p) x`, `{cp,a,b}`, `/bin/c? a b` -, or None. The command lines inside ( ... ), $( ... ), backticks,
+    <( ... ) and >( ... ) are read as well. `written` is the command line before its quoted text was neutralised,
+    offset for offset: the word is judged and returned as it stands there. Without it, and where its words do not
+    pair with the neutralised ones (a quoted line break in a string that is split again), the neutralised word is
+    judged, and every variable and substitution it shows is a made name. `line` and `again` are those of
+    made_name; the code of eval and of env -S is read once more whatever `again` says.
+    No command word: the value of an assignment (`X=$(...)`, `X=a$(...)b cmd`, `arr=($X $(...))`), an argument
+    (`echo $(date)`, `cp a $D`, `ls *.md`, `echo {a,b}`), an arithmetic expression (`$(( $X + 1 ))`, `(( $X > 1 ))`),
+    the words of `[[ ... ]]`, the name `command -v` looks up and the count of zsh's `repeat` (`repeat $(...) cmd`,
+    `repeat 1$(...) cmd`): the command word stands behind it. The name of a function that a substitution gives
+    (zsh: `function $(...) { ...; }`) is refused like a made command word: where the body starts is not read."""
+    frames = []                         # for each open ( $( `: the state of the command line around it
+    named = inert = value = test = False
+    # named: the simple command being read has its command word; inert: an expression, an array or a group of
+    # `[[ ]]` - no commands; value: the word of an assignment goes on; test: inside `[[ ... ]]`
+    last, backtick = 0, False
+    for m in [*separators(neutral), None]:
+        if m and not unescaped(neutral, m.start()):
+            continue                            # \( \) \; are characters of a word: find . \( ... \) -exec ... \;
+        piece = neutral[last:m.start()] if m else neutral[last:]
+        start = last
+        sep = m.group(0) if m else ""
+        tick_opens = sep == "`" and not backtick
+        substitution = sep == "$(" or tick_opens
+        if value:
+            # the word of an assignment goes on after the substitution that is its value: X=$(a)b, X=$(a)$(b)
+            start += re.match(r"\S*", piece).end()
+            piece = neutral[start:start + len(piece) - (start - last)]
+            value = substitution and not piece
+        glued = piece[-1:].strip() != ""        # the last word of the piece goes on into what the separator opens
+        assigned = glued and ASSIGNMENT_WORD.match(piece.split()[-1])
+        if test:
+            if "]]" in piece.split():
+                test, named = False, True
+        elif not (inert or named or value):
+            taken = []
+            words = command_words(piece, taken)
+            if substitution and (words == ["repeat"] and not glued or not words and glued and taken[-1:] == ["repeat"]):
+                value = True                    # the count of zsh's repeat: its word goes on, the command word follows it
+            elif words:
+                once = not (again or SPLIT_AGAIN in taken)      # the quotes of the line stand when the word is read
+                shown = command_words(marked(written[start:start + len(piece)], once)) if written is not None else []
+                paired = len(shown) == len(words)
+                if made_name(shown[0] if paired else words[0], line if paired else None, not once):
+                    return (shown[0] if shown else words[0]).translate(UNMARK)
+                if substitution and glued and len(words) == 1:
+                    return words[0] + "$( ... )"                # c$(printf p): the name goes on into the substitution
+                if substitution and words == ["function"]:
+                    return "$( ... )"                           # zsh: function $(...) { ...; } - the name of the function
+                if substitution and os.path.basename(words[0]) == "find" and (
+                        words[-1] in FIND_RUNS or glued and words[-2] in FIND_RUNS):
+                    return "$( ... )"                           # find ... -exec $(...): the command find runs
+                named = True
+                test = words[0] == "[[" and "]]" not in piece.split()
+            elif substitution:
+                if not assigned:
+                    return "$( ... )"                           # the substitution is the name
+                value = True
+        if sep in ("$(", "(") or tick_opens:
+            arithmetic = sep != "`" and neutral.startswith("(", m.end()) and arithmetic_at(neutral, m.end() - 1)
+            if tick_opens:
+                goes_on, within = True, False
+            elif sep == "$(":
+                goes_on, within = True, arithmetic
+            elif inert or test:
+                goes_on, within = True, True                    # a ( that groups inside an expression, an array, [[ ]]
+            elif m.start() and neutral[m.start() - 1] in "<>":
+                goes_on, within = True, False                   # <( ... ), >( ... )
+            elif assigned and ASSIGNMENT_WORD.fullmatch(piece.split()[-1]):
+                goes_on, within = True, True                    # arr=( ... ), arr+=( ... )
+            else:
+                # (( ... )) or a subshell - and the () of a function definition: what follows is a new command
+                goes_on, within = False, arithmetic
+            frames.append((named, inert, value, test, goes_on))
+            named, inert, value, test = False, within, False, False
+        elif sep == ")" or sep == "`":
+            was_named, inert, value, test, goes_on = frames.pop() if frames else (False, False, False, False, False)
+            named = was_named and goes_on       # the simple command around a substitution goes on after it
+            value = value and goes_on
+        elif not test:
+            named = value = False
+        if sep == "`":
+            backtick = not backtick
+        if m:
+            last = m.end()
+    return None
+
+
+def token_needs_unresolved_hint(item, words, cwd, project, in_substituted):
+    if unresolvable(expand(item, cwd, project)):
+        return True
+    if not in_substituted or not words:
+        return False
+    cmd = os.path.basename(words[0])
+    if cmd not in ("cp", "mv", "ln", "install") or copy_arguments(cmd, words[1:])[1] is not None:
+        return False
+    if cmd == "install" and install_directories(words[1:]):
+        return False                            # every operand is a target of its own, written out
+    last = words[-1]
+    if item == last:
+        return True
+    return bool(GLOB_CHARS.search(last)) and item in glob.glob(last if os.path.isabs(last) else os.path.join(str(cwd), last))
 
 
 def protected_reason(agent, hit, ctx):
@@ -2177,7 +3365,7 @@ def human_only(command, ctx, cwd=None):
     if cwd is None:
         cwd = ctx.project
     command = shell_code(command)
-    if HOOK_SWITCH.search(QUOTED.sub("''", command)):
+    if HOOK_SWITCH.search(unquoted(command)):
         return "Switching the gauntlet hooks off is reserved for the human."
     end = []
     for segment, words, at in walk(split_shell(command), cwd, ctx.project, end):   # `cd worktree && git push`
@@ -2351,7 +3539,7 @@ def inline_code_strings(cmd, args):
         codes.extend(interpreter_programs(cmd, args))
         for code in list(codes):
             for m in STRING_EXEC.finditer(code):
-                q = QUOTED.match(code, m.end())
+                q = CODE_STRING.match(code, m.end())
                 if q:
                     codes.append(q.group(0)[1:-1])   # the exec call's shell string: os.system('git push --force')
         codes.extend(argv_commands(codes))
@@ -2396,20 +3584,16 @@ def reads_stdin_program(words):
 
 def pipe_points(command):
     """Offsets of every `|` that joins two pipeline stages (not `||`, not the `>|` of a redirection) outside quotes."""
-    points, quote, i, n = [], None, 0, len(command)
+    points, i, n = [], 0, len(command)
     while i < n:
         c = command[i]
-        if quote == "'":
-            if c == "'":
-                quote = None
-        elif c == "\\":
+        if c == "\\":
             i += 1
-        elif c in "'\"":
-            if quote is None:
-                quote = c
-            elif quote == c:
-                quote = None
-        elif c == "|" and quote is None:
+        elif c == "'":
+            i = command.find("'", i + 1) if "'" in command[i + 1:] else n
+        elif c == '"':
+            i = string_end(command, i) - 1
+        elif c == "|":
             if command.startswith("||", i):
                 i += 1
             elif not redirection_part(command, i):
@@ -2421,18 +3605,15 @@ def pipe_points(command):
 def pipeline_start(command, point):
     """Where the pipeline that reaches the `|` at point begins: after the last `;`, `&&`, `||`, `&` or newline of
     its own nesting level. A group `( ... )` that is piped as a whole belongs to it."""
-    starts, quote, i = [0], None, 0
+    starts, i = [0], 0
     while i < point:
         c = command[i]
-        if quote:
-            if c == "\\" and quote == '"':
-                i += 1
-            elif c == quote:
-                quote = None
-        elif c == "\\":
+        if c == "\\":
             i += 1
-        elif c in "'\"":
-            quote = c
+        elif c == "'":
+            i = command.find("'", i + 1) if "'" in command[i + 1:] else point
+        elif c == '"':
+            i = string_end(command, i) - 1
         elif c == "(":
             starts.append(i + 1)
         elif c == ")":
@@ -2461,7 +3642,7 @@ def piped_shell_code(command):
         if not reads_stdin_program(reader):
             continue
         left = command[pipeline_start(command, point):point]
-        texts = [m.group(0)[1:-1] for m in QUOTED.finditer(left)]
+        texts = [left[start + 1:end - 1] for start, end, _ in quoted_spans(left)]
         for segment in split_shell(left):
             if segment in ("(", ")"):
                 continue
@@ -2546,65 +3727,160 @@ def backtick_end(command, i):
 def substitution_end(command, i):
     """Index just past the `)` that closes a `$(` whose body starts at i (len + 1 when it never closes).
     Quoting is per level: every nested $( ... ) and `...` opens a fresh context, so a quoted `)` inside it does
-    not end this body. (The `)` of a case pattern has its own `(` after shell_code.)"""
-    n, quote, depth = len(command), None, 0
+    not end this body, and a double-quoted string ends where string_parts says. (The `)` of a case pattern has its
+    own `(` after shell_code.)"""
+    n, depth = len(command), 0
     while i < n:
         c = command[i]
-        if quote == "'":
-            if c == "'":
-                quote = None
-        elif c == "\\":
+        if c == "\\":
             i += 1
-        elif quote is None and command.startswith("$'", i):
+        elif command.startswith("$'", i):
             i = ansi_c_end(command, i + 2) - 1
         elif command.startswith("$(", i):
             i = substitution_end(command, i + 2) - 1
         elif c == "`":
             i = backtick_end(command, i + 1) - 1
         elif c == '"':
-            quote = None if quote == '"' else '"'
-        elif quote is None:
-            if c == "'":
-                quote = "'"
-            elif c == "(":
-                depth += 1
-            elif c == ")":
-                if depth == 0:
-                    return i + 1
-                depth -= 1
+            i = string_end(command, i) - 1
+        elif c == "'":
+            i = command.find("'", i + 1)
+            if i < 0:
+                return n + 1
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            if depth == 0:
+                return i + 1
+            depth -= 1
         i += 1
     return n + 1
 
 
+DOLLAR = "$\x01"                            # a `$` as it is written, and as marked() writes one of a quoted string
+TICK = "`\x02"
+
+
+def string_parts(text, i):
+    """(end, parts) of the double-quoted string that opens at i. end: the index just past the `"` that closes it,
+    len + 1 when it never closes. parts: what the string holds that is a context of its own, in order, each
+    (how it opens, start, end, its own parts or None):
+      - `$(` and a backtick: a substitution. It ends at its parenthesis or at the next backtick whatever quotes
+        its body holds, and the body is a command line of its own;
+      - `${`: it ends at its `}`. A `"` inside it opens a string that ends inside it (a part `"` with parts of its
+        own), `${`, `$(`, `$[` and a backtick nest; a single quote there is read by paired_quote (a part `'`);
+      - `$[` and `$((`: an arithmetic expression, to its `]` or to the parenthesis that closes it. The brackets of
+        the first and the parentheses of the second pair (parts `[`, `(`); a quote in it is read by paired_quote.
+    Everything else is text of the string, where a backslash takes the next character. This is how bash and zsh
+    both read a string. What they read differently is Unreadable: a quote in `"${ ... }"`, `"$[ ... ]"` or
+    `"$(( ... ))"` that bash pairs and zsh takes for a character, a parenthesis in `"$[ ... ]"` or in a ${ ... } of
+    an expression, which only one of them counts."""
+    return string_rest(text, i + 1, '"')
+
+
+def string_end(text, i):
+    """Index just past the `"` that closes the double-quoted string opened at i (string_parts)."""
+    return string_rest(text, i + 1, '"')[0]
+
+
+def string_rest(text, i, close, strict=False):
+    """string_parts for what follows i up to `close`: the `"` of the string, the `}` of a ${ ... }, the `]` of a
+    $[ ... ] or the `)` of a $(( ... )) in it. strict: a parenthesis here is Unreadable."""
+    parts, n = [], len(text)
+    while i < n:
+        c, start, inner = text[i], i, None
+        if c == "\\":
+            i += 2
+            continue
+        if c == close:
+            return i + 1, parts
+        if c in TICK:
+            kind, i = "`", backtick_end(text, i + 1)
+        elif c in DOLLAR and text.startswith("((", i + 1) and arithmetic_at(text, i + 1):
+            kind = "$(("
+            i, inner = string_rest(text, i + 2, ")", True)
+        elif c in DOLLAR and text.startswith("(", i + 1):
+            kind, i = "$(", substitution_end(text, i + 2)
+        elif c in DOLLAR and text[i + 1:i + 2] in ("{", "["):
+            kind = "$" + text[i + 1]
+            i, inner = string_rest(text, i + 2, "}" if kind == "${" else "]", strict or kind == "$[")
+        elif c == '"' and close == "}":
+            kind = c
+            i, inner = string_rest(text, i + 1, '"')
+        elif c in "'\"" and close != '"':
+            kind, i = c, paired_quote(text, i, close)
+            if i == start + 1:
+                continue                        # no pair: a character
+        elif c == {"]": "[", ")": "("}.get(close):
+            kind = c
+            i, inner = string_rest(text, i + 1, close, strict)
+        elif c in "()" and strict:
+            raise Unreadable(BOTH_WAYS)
+        else:
+            i += 1
+            continue
+        parts.append((kind, start, i, inner))
+    return n + 1, parts
+
+
+def shell_words(text):
+    """The words of a piece of a command line, quotes and backslashes taken off - what shlex.split gives in POSIX
+    mode for text whose strings hold no context of their own, ValueError for a quote that never closes and for a
+    backslash at the end included. What a double-quoted string holds as a context of its own (string_parts) goes
+    into the word as it is written: the quotes inside a substitution are the quotes of its body."""
+    words, word, i, n = [], None, 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in " \t\r\n":
+            if word is not None:
+                words.append("".join(word))
+                word = None
+            i += 1
+            continue
+        word = [] if word is None else word
+        if c == "\\":
+            if i + 1 >= n:
+                raise ValueError("No escaped character")
+            word.append(text[i + 1])
+            i += 2
+        elif c == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                raise ValueError("No closing quotation")
+            word.append(text[i + 1:end])
+            i = end + 1
+        elif c == '"':
+            end, parts = string_parts(text, i)
+            if end > n:
+                raise ValueError("No closing quotation")
+            at = i + 1
+            for _, a, b, _ in parts:
+                word += [STRING_ESCAPE.sub(r"\1", text[at:a]), text[a:b]]
+                at = b
+            word.append(STRING_ESCAPE.sub(r"\1", text[at:end - 1]))
+            i = end
+        else:
+            word.append(c)
+            i += 1
+    if word is not None:
+        words.append("".join(word))
+    return words
+
+
+STRING_ESCAPE = re.compile(r'\\(["\\])')      # in a double-quoted string shlex takes the backslash off these two
+
+
 def command_substitutions(command):
     """Bodies of $(...) and `...` that the shell actually executes: unquoted and inside double quotes run
-    substitutions, inside single quotes they are literal text. Returned bodies are re-checked by the caller,
-    which recurses into nested substitutions on its own."""
+    substitutions, inside single quotes they are literal text (substitutions). Returned bodies are re-checked by
+    the caller, which recurses into nested substitutions on its own."""
     bodies = []
-    i, n, quote = 0, len(command), None
-    while i < n:
-        c = command[i]
-        if quote == "'":
-            if c == "'":
-                quote = None
-        elif c == "\\":
-            i += 1                              # an escaped character, also inside double quotes
-        elif quote is None and command.startswith("$'", i):
-            i = ansi_c_end(command, i + 2) - 1
-        elif command.startswith("$(", i):
-            end = substitution_end(command, i + 2)
-            bodies.append(command[i + 2:end - 1])
-            i = end - 1
-        elif c == "`":
-            end = backtick_end(command, i + 1)
+    for start, end, kind in substitutions(command):
+        if kind == "`":
             # the shell removes one level of backslashes before it runs the body
-            bodies.append(re.sub(r"\\([`$\\])", r"\1", command[i + 1:end - 1]))
-            i = end - 1
-        elif c == '"':
-            quote = None if quote == '"' else '"'
-        elif c == "'" and quote is None:
-            quote = "'"
-        i += 1
+            bodies.append(re.sub(r"\\([`$\\])", r"\1", command[start + 1:end - 1]))
+        else:
+            arithmetic = command.startswith("(", start + 2) and arithmetic_at(command, start + 1)
+            bodies.append((Expression if arithmetic else str)(command[start + 2:end - 1]))
     return bodies
 
 
@@ -3243,7 +4519,7 @@ def switch_judgment(agent, words, command, cwd, ctx):
     it does not find, a variable, git moved by -c, --git-dir or GIT_DIR, a directory it did not follow: the caller
     judges it by its text."""
     if not words or os.path.basename(words[0]) != "git" or not known(cwd) \
-            or GIT_LOCATION.search(QUOTED.sub("''", command)):
+            or GIT_LOCATION.search(unquoted(command)):
         return False, None
     args = words[1:]
     index = git_subcommand_index(args)
@@ -3412,26 +4688,20 @@ def split_shell(command):
     Subshell boundaries are emitted as standalone '(' / ')' markers (a '$(' and a backtick open a scope too) so
     the caller can keep a cd inside ( ... ) from leaking to the parent shell."""
     parts, buf = [], []
-    quote, esc, i, n, backtick = None, False, 0, len(command), False
+    i, n, backtick = 0, len(command), False
     while i < n:
         c = command[i]
-        if esc:
-            buf.append(c)
-            esc = False
-        elif c == "\\" and quote != "'":
-            buf.append(c)
-            esc = True
-        elif quote:
-            buf.append(c)
-            if c == quote:
-                quote = None
+        if c == "\\":
+            buf.append(command[i:i + 2])
+            i += 1
         elif command.startswith("$'", i):       # ANSI-C string: an escaped quote inside does not close it
             end = ansi_c_end(command, i + 2)
             buf.append(command[i:end])
             i = end - 1
-        elif c in "'\"":
-            quote = c
-            buf.append(c)
+        elif c in "'\"":                         # a quote that never closes holds the rest of the line
+            end = command.find("'", i + 1) + 1 or n if c == "'" else min(string_end(command, i), n)
+            buf.append(command[i:end])
+            i = end - 1
         elif command.startswith(("||", "&&"), i):
             parts.append("".join(buf))
             buf = []
@@ -3479,38 +4749,114 @@ def segments_scoped(command):
     return [s for s in out if s.strip()]
 
 
-def words_of(segment):
+def wrapper_name(word):
+    """The wrapper a word names, or None. A wrapper is the same program whatever path it is called by
+    (/usr/bin/env, /usr/bin/sudo) and under the name GNU's build has beside the BSD one (gtimeout)."""
+    name = os.path.basename(word)
+    name = GNU_NAMES.get(name, name)
+    return name if name in WRAPPERS else None
+
+
+def skip_options(wrapper, words):
+    """Takes the options of a wrapper off the front of words, with their values, up to `--`: {option: its value}."""
+    value_opts, taken = WRAPPER_VALUE_OPTS[wrapper], {}
+    while words and words[0].startswith("-") and words[0] != "-":
+        opt = words.pop(0)
+        if opt == "--":
+            break
+        if opt in value_opts:
+            taken[opt] = words.pop(0) if words else None
+        elif opt.startswith("--") or wrapper in WRAPPER_LONG_NAMES:
+            name, _, value = opt.partition("=")
+            taken[name] = value if "=" in opt else None
+        else:
+            for i, flag in enumerate(opt[1:], 1):       # a cluster: -iu root, -n5, -oL
+                taken["-" + flag] = None
+                if "-" + flag in value_opts:
+                    taken["-" + flag] = opt[i + 1:] or (words.pop(0) if words else None)
+                    break
+    return taken
+
+
+def words_of(segment, seen_wrappers=None):
+    """The words of a simple command from its command word on: the assignments, keywords and wrappers before it
+    are taken off, with the options and operands of each wrapper - and `function NAME` before the body of a
+    function, whose first command stands in the same simple command (`function f { cp a b; }`). seen_wrappers,
+    when given, collects what was taken off, in order: an assignment as it is written, a keyword, `function`, the
+    name of a wrapper - and after a wrapper behind which the command is another process the mark OTHER_PROCESS,
+    ("chdir", directory) for the directory a wrapper runs its command in (env -C, sudo -D), SPLIT_AGAIN where the
+    words that follow are split out of one word (env -S), and LOOKS_UP after a `command` whose options hold -v or
+    -V: it runs nothing, the words that follow are the names it looks up."""
     segment = here_strings(segment)[0]      # `<<< text` is what the command reads, not an argument of it
     try:
-        words = shlex.split(segment, posix=True)
+        words = shell_words(segment)
     except ValueError:
         words = segment.split()
-    # a wrapper is the same program whatever path it is called by: /usr/bin/env, /usr/bin/sudo
-    while words and (re.match(r"^\w+=", words[0]) or os.path.basename(words[0]) in WRAPPERS
-                     or words[0] in SHELL_KEYWORDS):
-        wrapper = words.pop(0)
-        if wrapper not in SHELL_KEYWORDS:
-            wrapper = os.path.basename(wrapper)
+    seen = [] if seen_wrappers is None else seen_wrappers
+    plain = True                            # only keywords so far: `time` and `function` are still words of the shell
+    while words:
+        if re.match(r"^\w+=", words[0]):    # NAME=value before a command: no wrapper, whatever its value names
+            seen.append(words.pop(0))
+            plain = False
+            continue
+        if words[0] in SHELL_KEYWORDS:
+            seen.append(words.pop(0))
+            continue
+        if plain and words[0] == "function" and len(words) > 1:
+            # function NAME { ...; }: what follows the name is the body. The name is one word, whatever it is; zsh
+            # takes several names, and none before the { of a function it runs at once
+            seen.append(words.pop(0))
+            if words[0] != "{":
+                words.pop(0)
+                body = next((k for k, w in enumerate(words) if w in LIST_OPENERS or w == "[["), 0)
+                del words[:body]
+            continue
+        if words[0] == "repeat" and len(words) > 1:
+            # zsh: repeat COUNT command - a loop that needs no `do`; its command stands in the same simple command.
+            # The count goes also where the words end with it: the command word may be a substitution behind it
+            seen.append(words.pop(0))
+            words.pop(0)
+            continue
+        wrapper = wrapper_name(words[0])
+        if wrapper is None:
+            break
+        keyword = plain and words[0] == "time"
+        own = wrapper in SHELL_OWN_WRAPPERS or keyword
+        words.pop(0)
+        seen.append(wrapper)
+        if not own:
+            seen.append(OTHER_PROCESS)
+        plain = keyword
+        if wrapper in ZSH_MODIFIERS:
+            continue
+        if wrapper == "coproc":
+            if len(words) > 1 and words[1] in LIST_OPENERS and words[0] not in LIST_OPENERS:
+                words.pop(0)                # coproc NAME { ...; }: the name of the coprocess
+            continue
         if wrapper == "env":
             split_value = None
             while words and words[0].startswith("-"):
                 opt = words.pop(0)
-                name = opt.split("=", 1)[0]
                 if opt.startswith("--"):
                     if long_opt(opt, "--split-string", 3):
                         # the value IS the command: env splits and executes it, so surface it
                         split_value = opt.split("=", 1)[1] if "=" in opt else (words.pop(0) if words else None)
                         break
-                    if "=" not in opt and name in WRAPPER_VALUE_OPTS["env"] and words:
-                        words.pop(0)
+                    value = opt.split("=", 1)[1] if "=" in opt else None
+                    # env takes every unambiguous prefix of a long option: --chd, --uns
+                    if "=" not in opt and any(long_opt(opt, o, 3) for o in WRAPPER_VALUE_OPTS["env"]) and words:
+                        value = words.pop(0)
+                    if long_opt(opt, "--chdir", 3) and value is not None:
+                        seen.append(("chdir", value))
                     continue
                 for i, flag in enumerate(opt[1:], 1):     # a short cluster: -iS 'cmd', -S'cmd', -uNAME, -C dir
                     if flag == "S":
                         split_value = opt[i + 1:] or (words.pop(0) if words else None)
                         break
-                    if flag in "uC":                      # takes a value: the rest of the cluster or the next word
-                        if not opt[i + 1:] and words:
-                            words.pop(0)
+                    if "-" + flag in WRAPPER_VALUE_OPTS["env"]:   # its value: the rest of the cluster or the next word
+                        value = opt[i + 1:] or (words.pop(0) if words else None)
+                        if flag == "C" and value is not None:
+                            seen.append(("chdir", value))
                         break
                 if split_value is not None:
                     break
@@ -3520,29 +4866,45 @@ def words_of(segment):
                 except ValueError:
                     inner = split_value.split()
                 words = inner + words
+                seen.append(SPLIT_AGAIN)
                 continue                       # re-strip wrappers on the surfaced command (nested env/sudo)
             while words and re.match(r"^\w+=", words[0]):
                 words.pop(0)   # env NAME=VALUE assignments before the wrapped command
-        elif wrapper in WRAPPER_VALUE_OPTS:
-            value_opts = WRAPPER_VALUE_OPTS[wrapper]
-            while words and words[0].startswith("-"):
-                opt = words.pop(0)
-                name = opt.split("=", 1)[0]
-                if "=" not in opt and name in value_opts and words:
-                    words.pop(0)
-            if wrapper == "timeout" and words:
-                words.pop(0)   # the duration
-            while words and re.match(r"^\w+=", words[0]):
-                words.pop(0)   # env NAME=VALUE assignments before the wrapped command
+            continue
+        taken = skip_options(wrapper, words)
+        if wrapper == "command" and ("-v" in taken or "-V" in taken):
+            seen.append(LOOKS_UP)               # command -v, -V, -pv, -p -v, -vp: a lookup, by its own options
+        if wrapper == "sudo":
+            for option in ("-D", "--chdir"):    # the directory sudo runs the command in
+                if taken.get(option):
+                    seen.append(("chdir", taken[option]))
+        if wrapper == "busybox" and "--install" in taken:
+            return ["install", "-d"] + words    # busybox --install [-s] DIR links every applet into DIR: a write there
+        for _ in range(WRAPPER_OPERANDS.get(wrapper, 0)):
+            if words:
+                words.pop(0)
+        if wrapper == "flock" and len(words) > 1 and words[0] in ("-c", "--command"):
+            words = ["sh", "-c", words[1]]      # flock FILE -c 'code' hands the code to a shell
+        while words and re.match(r"^\w+=", words[0]):
+            words.pop(0)   # env NAME=VALUE assignments before the wrapped command
+    if words[:2] == ["eval", "--"]:
+        del words[1]        # eval -- code: the end of the options eval does not have
     return words
+
+
+def shell_own(seen_wrappers):
+    """True when the command behind these wrappers runs in the shell itself, so that its `cd` moves the shell."""
+    return OTHER_PROCESS not in seen_wrappers
 
 
 class Dir(str):
     """A working directory with what the hook knows about it. `known` is False after a cd it could not follow
     (`cd "$DIR"`, `cd -`, popd): the text is then only the last directory it knew. `seen` lists the directories
-    the command has been in - the candidates for where it really is."""
+    the command has been in - the candidates for where it really is. `either` holds the two known directories the
+    command is in one of, after the body of a function that changes the directory (either)."""
     known = True
     seen = ()
+    either = ()
 
 
 def directory(path, seen, is_known=True):
@@ -3592,7 +4954,7 @@ def follow_cd(words, cwd, project, substitution=None):
     if TOPLEVEL.search(target):
         target = TOPLEVEL.sub(lambda m: git(str(cwd), "rev-parse", "--show-toplevel") or project, target)
     home = os.path.expanduser("~")
-    target = expand(target, cwd, project).replace("${HOME}", home).replace("$HOME", home)
+    target = HOME_VARIABLE.sub(lambda m: home, expand(target, cwd, project))
     if "$" in target or "`" in target or GLOB_CHARS.search(target):
         return directory(cwd, seen, False)
     if not os.path.isabs(target) and not known(cwd):
@@ -3601,22 +4963,83 @@ def follow_cd(words, cwd, project, substitution=None):
     return directory(os.path.realpath(target if os.path.isabs(target) else os.path.join(cwd, target)), seen)
 
 
+def either(before, after, project):
+    """The directory after the body of a function that changes it: the function has been called by now, or it has
+    not. Not known - the directory before the body, with the candidates of both. Where the guard knows both - the
+    directory before the body and the one the body ends in -, the directory is one of these two (`either`): a
+    command that follows is judged in each of them, as in a known directory (alternatives)."""
+    seen = []
+    for d in candidates(before, project) + candidates(after, project):
+        if d not in seen:
+            seen.append(d)
+    here = directory(str(before), seen, False)
+    if known(before) and known(after):
+        here.either = (before, after)
+    return here
+
+
+def alternatives(steps):
+    """The simple commands of walk, each once for every directory it may run in: after the body of a function that
+    changes the directory - in the directory before the body and in the one the body ends in, both known (either)."""
+    for segment, words, cwd in steps:
+        for here in getattr(cwd, "either", None) or (cwd,):
+            yield segment, words, here
+
+
 def walk(parts, cwd, project, end=None):
-    """The simple commands of a split command line, each with its words and the directory it runs in: a cd is
-    followed, and one made inside ( ... ), $( ... ) or backticks ends with them. The directory the command line
-    ends in is appended to `end`."""
+    """The simple commands of a split command line, each with its words and the directory it runs in: a cd of the
+    shell is followed, and one made inside ( ... ), $( ... ) or backticks ends with them. A cd behind a wrapper
+    that runs another process moves nothing. The body of a function - `f() { ...; }`, `function f { ...; }` - is
+    read as the commands of the line, in the directory the definition stands in; a cd in the body runs when the
+    function is called, so after the body the directory is either one (either): one of two known directories, or
+    not known where one of them is not. Where a body has no braces (`f() if ...; fi`) its end is not read, and
+    every cd from there on leaves either directory.
+    The directory the command line ends in is appended to `end`."""
     stack = []
+    groups = []         # the open { ... }: the directory before the body of a function, None for a list of commands
+    head = False        # the head of a definition has been read (`f()`, `function f`): the body is the next command
+    loose = False       # inside the body of a function that has no braces
     for i, segment in enumerate(parts):
         if segment == "(":
-            stack.append(cwd)
+            if head and parts[i + 1:i + 2] != [")"]:
+                head = False                    # f() ( ... ): the body is a subshell, and its cd ends with it
+            stack.append((cwd, len(groups), loose))
         elif segment == ")":
             if stack:
-                cwd = stack.pop()
+                cwd, depth, loose = stack.pop()
+                del groups[depth:]
         else:
-            words = words_of(segment)
-            substituted = words in (["cd"], ["pushd"]) and parts[i + 1:i + 2] == ["("]
-            cwd = follow_cd(words, cwd, project, parts[i + 2:i + 4] if substituted else None)
-            yield segment, words, cwd
+            seen = []
+            words = words_of(segment, seen)
+            for mark in seen:
+                if mark == "function":
+                    head = True
+                elif mark == "{":
+                    groups.append(cwd if head else None)
+                    head = False
+            if head and words:
+                loose = True                    # function f if ...; fi, f() for ...; done
+            # the () of a definition follow its name: `f() { ...`, also behind a keyword (`then f() { ...`)
+            head = head and not words or len(words) == 1 and parts[i + 1:i + 3] == ["(", ")"]
+            if words[:1] == ["}"] and len(groups) > (stack[-1][1] if stack else 0):
+                before = groups.pop()
+                if before is not None and cwd is not before:
+                    cwd = either(before, cwd, project)
+            if shell_own(seen):
+                substituted = words in (["cd"], ["pushd"]) and parts[i + 1:i + 2] == ["("]
+                moved = follow_cd(words, cwd, project, parts[i + 2:i + 4] if substituted else None)
+                cwd = either(cwd, moved, project) if loose and moved is not cwd else moved
+                yield segment, words, cwd
+            else:
+                # another process: its cd is its own, and a wrapper may give it a directory (env -C, sudo -D)
+                here = cwd
+                for mark in seen:
+                    if isinstance(mark, tuple) and mark[0] == "chdir":
+                        here = follow_cd(["cd", mark[1]], here, project)
+                yield segment, words, here
+    for before in reversed(groups):             # a body that does not end on this line
+        if before is not None and cwd is not before:
+            cwd = either(before, cwd, project)
     if end is not None:
         end.append(cwd)
 
@@ -3634,18 +5057,107 @@ def mentions(command, path):
 
 def without_gradle_tasks(text):
     """`./gradlew gauntlet` names a task, not the directory: drop task names (bare words of a Gradle call that are
-    neither options nor option values) before the text match; everything else of the command stays."""
-    for segment in segments(text):
-        words = words_of(segment)
-        if not words or os.path.basename(words[0]) not in GRADLE:
+    neither options nor option values) before the text match; everything else of the command stays, a quoted
+    string as it is written - a separator inside quotes ends no command."""
+    neutral = neutralised(text)
+    out, last = [], 0
+    for m in [*separators(neutral), None]:
+        end = m.start() if m else len(text)
+        piece = text[last:end]
+        words = words_of(neutral[last:end])
+        if words and os.path.basename(words[0]) in GRADLE:      # only inside the Gradle call itself
+            tasks = {w for i, w in enumerate(words[1:], 1)
+                     if not w.startswith("-") and "/" not in w and words[i - 1] not in GRADLE_PATH_OPTIONS}
+            for task in tasks:
+                piece = re.sub(r"(?<!\S)([\"']?)" + re.escape(task) + r"\1(?!\S)", " ", piece)
+        out.append(piece)
+        if m:
+            out.append(m.group(0))
+            last = m.end()
+    return "".join(out)
+
+
+def assigned_words(command):
+    """The words of the command line that give a variable its value, as bash reads them - quotes removed, the
+    pieces of a word joined: `NAME=value` wherever it stands (before a command, after export, declare, local or
+    env), the elements of `NAME=( ... )` and the list of `for NAME in ...`. The words are those of the line as it
+    is written, offset for offset; the neutralised line only says where a simple command ends: a value in quotes
+    that starts with a line break or a `;` is returned as it is written. An escaped separator (`\\;`) is a character
+    of its word; a piece whose quotes do not pair is returned whole beside its words."""
+    neutral = neutralised(command)
+    found, frames, last = [], [], 0             # frames: the open ( and $(, True for the list of an array
+    for m in [*separators(neutral), None]:
+        if m and not unescaped(neutral, m.start()):
             continue
-        tasks = {w for i, w in enumerate(words[1:], 1)
-                 if not w.startswith("-") and "/" not in w and words[i - 1] not in GRADLE_PATH_OPTIONS}
-        cleaned = segment
-        for task in tasks:
-            cleaned = re.sub(r"(?<!\S)" + re.escape(task) + r"(?!\S)", " ", cleaned)
-        text = text.replace(segment, cleaned, 1)     # only inside the Gradle call itself
-    return text
+        piece = command[last:m.start()] if m else command[last:]
+        sep = m.group(0) if m else ""
+        try:
+            words = shell_words(piece)
+        except ValueError:
+            words = piece.split()
+            found.append(piece)                 # split at blanks, a quoted value loses its words: all of it counts
+        if frames and frames[-1]:
+            found += words
+        else:
+            found += [w for w in words if ASSIGNMENT_WORD.match(w)]
+            loop = next((i for i, w in enumerate(words[:-2]) if w in ("for", "select") and words[i + 2] == "in"), None)
+            if loop is not None:
+                found += words[loop + 3:]
+        if sep in ("(", "$("):
+            glued = piece[-1:].strip() != "" and words
+            frames.append(bool(sep == "(" and glued and ASSIGNMENT_WORD.fullmatch(words[-1])))
+        elif sep == ")" and frames:
+            frames.pop()
+        if m:
+            last = m.end()
+    return found
+
+
+def whole_text(command):
+    """The command line as the text a write is matched against when the guard does not know its path: the line
+    outside quotes, and what its quotes hold where the value of a path is set - the words of its assignments
+    (`D='dir/file'`, `export D="dir"`, `A=('dir/file')`, `for D in 'dir/file'`) and the bodies of its
+    substitutions (`$(echo 'dir/file')`), these also without their quote characters: bash joins the pieces of a
+    word, and `dir'/file'` names dir/file. Any other quoted string is the text of an argument (`cat "dir/file"`,
+    `echo "dir"`, `cp "$HOME/.env" .env.local`) and is not matched. The task names of a Gradle call are dropped."""
+    parts = [without_gradle_tasks(unquoted(command))] + assigned_words(command)
+    for body in command_substitutions(command):
+        body = without_gradle_tasks(str(body))
+        parts += [body, body.replace("'", "").replace('"', "")]
+    return "\n".join(parts)
+
+
+def set_on_the_line(word, whole):
+    """True when the word holds a variable whose value the guard knows (expand) and the command line may give it
+    another one: the name stands in the line as a word that is no use of the value - `PWD=dir`, `read PWD`,
+    `for PWD in ...`, `export CLAUDE_PROJECT_DIR=dir`."""
+    names = {m.group(1) or m.group(2) for m in KNOWN_VARIABLE.finditer(word)}
+    return any(re.search(r"(?<![\w$])(?<!\$\{)" + name + r"(?!\w)", whole) for name in names)
+
+
+def unresolved_redirect(neutral, project, whole):
+    """The first redirection of the neutralised command line whose file the guard cannot know - a variable or a
+    substitution in its word that expand() does not read (`> $D/x`, `> "$tmp"`, `> $(mktemp)`, `` > `mktemp` ``,
+    `> dir$(echo /x)`), or a variable it reads that the line `whole` may set (`PWD=dir; ... > $PWD/x`) -, or None.
+    A descriptor is no file (`>&2`, `2>&"$saved"`), `> "$PWD/x"` is a path the guard reads, and the > of
+    `[[ a > b ]]` compares."""
+    for m in REDIRECT.finditer(neutral):
+        word = here_word(neutral, m.end())[0]
+        if not word or not unescaped(neutral, m.start()):
+            continue
+        try:
+            plain = "".join(shell_words(word))
+        except ValueError:
+            plain = word
+        if m.group(1) == ">&" and (FD_WORD.fullmatch(plain) or into_descriptor(neutral, m.start())):
+            continue
+        before = neutral[:m.start()]
+        if before.rfind("[[ ") > before.rfind(" ]]"):
+            continue
+        word = SINGLE_QUOTED.sub("", word)
+        if unresolvable(expand(word, "/", project)) or set_on_the_line(word, whole):
+            return word
+    return None
 
 
 def inline_code(words):
@@ -3714,7 +5226,7 @@ def perl_writes(text):
     attached (-esystem(...)), joined by newlines. Its match patterns are data - `perl -ne 'print if /`/'` and
     `perl -ne 'print if /open/'` only read."""
     try:
-        words = shlex.split(text, posix=True)
+        words = shell_words(text)
     except ValueError:
         words = []
     start = next((k for k, w in enumerate(words) if os.path.basename(w) == "perl"), None)
@@ -4085,8 +5597,49 @@ def move_operands(args):
     return every_operand("mv", args)
 
 
+def install_directories(args):
+    """True for `install -d` / `--directory`: it copies nothing, every operand is a directory it creates."""
+    return any(flag == "d" or long_opt(flag, "--directory", 4) for flag in copy_arguments("install", args)[0])
+
+
+def value_of_an_option(cmd, args, joined):
+    """True when the substitution these arguments of cp / ln / mv / install go on into stands in the value of an
+    option that names no file: `-m $(...)`, `-m$(...)`, `--mode=$(...)`, `-o $(id -un)`. joined: the last of the
+    arguments goes on into the substitution. An operand, a flag and the directory of -t are no such value."""
+    mark = "\0"
+    args = args[:-1] + [args[-1] + mark] if joined and args else args + [mark]
+    flags, target, operands = copy_arguments(cmd, args)
+    return not any(mark in word for word in [*flags, target or "", *operands])
+
+
+def directories_written_out(words, following, joined, later):
+    """The words of `install -d` whose substitutions all stand in the value of an option (value_of_an_option),
+    with 0 for each of them: the directories it creates are written out, and they are judged as they are with
+    `-m 755`. None for another command and where a substitution may be an operand, a flag or the directory of -t.
+    `words` are the words up to the first substitution and `following` the ones after it; `joined` and `later`
+    say where each substitution stands (before_substitution)."""
+    if not words or os.path.basename(words[0]) != "install":
+        return None
+    full, at = list(words), 0
+    for count, glued in [(0, joined), *later]:
+        if glued is None:                       # the word goes on from the substitution before it: `$(printf 7)55`
+            full[-1] += following[count]
+            at = count + 1
+            continue
+        full += following[at:count]
+        at = count
+        if not value_of_an_option("install", full[1:], glued):
+            return None
+        if glued:
+            full[-1] += "0"
+        else:
+            full.append("0")
+    full += following[at:]
+    return full if install_directories(full[1:]) else None
+
+
 def install_destination(args):
-    return copy_destination("install", args)
+    return every_operand("install", args) if install_directories(args) else copy_destination("install", args)
 
 
 def rsync_destination(args):
@@ -4205,11 +5758,11 @@ def unexpanded_redirect(neutral):
     `> $(mktemp)`, `> /tmp/run-$(date +%s).log`, `` > `mktemp` ``, `> ~/x`), or None. A descriptor (`>&2`,
     `2>&"$saved_stderr"`) is no file, and an escaped `\\>` is a character."""
     for m in REDIRECT.finditer(neutral):
-        word = HERE_WORD.match(neutral, m.end()).group(1)
+        word = here_word(neutral, m.end())[0]
         if not word or not unescaped(neutral, m.start()):
             continue                            # >(...) is a process substitution, judged as the code it runs
         try:
-            plain = "".join(shlex.split(word))
+            plain = "".join(shell_words(word))
         except ValueError:
             plain = word
         if m.group(1) == ">&" and (FD_WORD.fullmatch(plain) or into_descriptor(neutral, m.start())):
@@ -4219,17 +5772,46 @@ def unexpanded_redirect(neutral):
     return None
 
 
-def before_substitution(neutral):
-    """The simple commands of the neutralised command line whose words go on into a command substitution: segments()
-    ends `cp /tmp/x $(echo dir)/A.java` where the substitution starts, so the destination is not among its words."""
-    found, last, backtick = set(), 0, False
-    for m in separators(neutral):
-        sep = m.group(0)
-        if sep == "$(" or (sep == "`" and not backtick):
-            found.add(neutral[last:m.start()])
+def before_substitution(neutral, later=None):
+    """The simple commands of the neutralised command line whose words go on into a substitution - $( ... ),
+    backticks, $(( ... )), and a process substitution <( ... ) or >( ... ): segments() ends
+    `cp /tmp/x $(echo dir)/A.java` where the substitution starts, so the destination is not among its words.
+    Each such segment with the words of the same simple command that follow its substitutions, quotes removed:
+    in `cp /tmp/x$(...) 'dir/A.java'` the destination is written out, and no segment of its own.
+    later, when given, collects for each such segment its substitutions after the first one: (how many of the
+    following words stand before the substitution, whether the last of them goes on into it) - and, with None for
+    the second, each following word that goes on from the substitution before it (`$(printf 7)55`)."""
+    found, frames, current, last, backtick = {}, [], None, 0, False
+    for m in [*separators(neutral), None]:
+        piece = neutral[last:m.start()] if m else neutral[last:]
+        sep = m.group(0) if m else ""
+        if current is not None:
+            try:
+                more = shell_words(piece)
+            except ValueError:
+                more = piece.split()
+            if later is not None and more and piece[:1].strip():
+                later.setdefault(current, []).append((len(found[current]), None))
+            found[current] += more
+        tick_opens = sep == "`" and not backtick
+        if sep == "$(" or tick_opens or (sep == "(" and neutral[m.start() - 1:m.start()] in ("<", ">")):
+            if current is not None and later is not None:
+                later.setdefault(current, []).append((len(found[current]), piece[-1:].strip() != ""))
+            current = piece if current is None else current
+            found.setdefault(current, [])
+            frames.append(current)
+            current = None
+        elif sep == "(":
+            frames.append(None)
+            current = None
+        elif sep == ")" or sep == "`":
+            current = frames.pop() if frames else None
+        else:
+            current = None
         if sep == "`":
             backtick = not backtick
-        last = m.end()
+        if m:
+            last = m.end()
     return found
 
 

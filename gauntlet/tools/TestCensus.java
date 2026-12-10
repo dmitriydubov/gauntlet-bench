@@ -17,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import javax.xml.parsers.SAXParser;
 import javax.xml.parsers.SAXParserFactory;
@@ -126,6 +127,9 @@ public class TestCensus {
 
     record Allow(PathMatcher matcher, String ruleId) {
     }
+
+    static final Pattern ALLOW_RULE = Pattern.compile("[A-Z]\\d+");
+    static final Pattern ALLOW_LINE_SUFFIX = Pattern.compile("^(.+):(\\d+)$");
 
     /** One Test task: its compiled classes, where their sources live, and its results (null: it ran nothing). */
     record Task(String name, List<Path> classDirs, List<Path> sourceRoots, Path results, String notRun,
@@ -756,7 +760,11 @@ public class TestCensus {
         return list;
     }
 
-    /** The integrity allowlist, read as IntegrityCheck reads it: a path glob and a rule id; '#' starts a comment. */
+    /**
+     * The integrity allowlist, read as IntegrityCheck reads it: the rule id is the last token when it looks like one
+     * and the path glob all before it (a path may hold spaces), otherwise a glob and a rule id; '#' starts a comment.
+     * T6 names no line: an entry with a :line suffix never matched a finding of the census and does not now.
+     */
     static List<Allow> readAllowlist(Path file) throws IOException {
         List<Allow> list = new ArrayList<>();
         if (file == null || !Files.isRegularFile(file)) {
@@ -768,8 +776,14 @@ public class TestCensus {
                 continue;
             }
             String[] parts = line.split("\\s+");
-            if (parts.length >= 2) {
-                list.add(new Allow(FileSystems.getDefault().getPathMatcher("glob:" + parts[0]), parts[1]));
+            if (parts.length < 2) {
+                continue;
+            }
+            String last = parts[parts.length - 1];
+            boolean fromEnd = ALLOW_RULE.matcher(last).matches();
+            String glob = fromEnd ? line.substring(0, line.length() - last.length()).trim() : parts[0];
+            if (!ALLOW_LINE_SUFFIX.matcher(glob).matches()) {
+                list.add(new Allow(FileSystems.getDefault().getPathMatcher("glob:" + glob), fromEnd ? last : parts[1]));
             }
         }
         return list;

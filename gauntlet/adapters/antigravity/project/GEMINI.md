@@ -1,168 +1,67 @@
-# GEMINI.md — работа по методу gauntlet в Google Antigravity (agy, Gemini 4)
+# GEMINI.md — режим `daily` gauntlet в Google Antigravity (`agy`, Gemini 4)
 
-Файл человека, как `CLAUDE.md`: агент его не правит. Процесс и правила набора — в @gauntlet/CLAUDE.md. Этот файл
-говорит, как работать по ним в Antigravity и чем Antigravity заменяет механизмы Claude Code. Где `gauntlet/CLAUDE.md`
-говорит о Claude Code (хуки, сабагенты, `.claude/`, `CLAUDE_CODE_REMOTE`), действуют замены раздела 2; в остальном
-главный — `gauntlet/CLAUDE.md`. Если ты координатор серии, процесс серии задаёт твой промпт
-(`gauntlet/adapters/antigravity/coordinator.md`).
+Файл человека: агент его не правит. По умолчанию (`GAUNTLET_MODE` не задана или `daily`) действует режим `daily` по
+`gauntlet/RULES.md` и этому файлу.
 
-## 0. Начало сессии (главный агент сессии задачи)
+**Режим `refactor` (`GAUNTLET_MODE=refactor` или строка статуса `refactor`):** прочитай целиком
+`gauntlet/adapters/antigravity/refactor.md` и работай по нему (`coordinator.md` и роли `.agents/` — только там).
 
-1. Прочитай `.git/gauntlet-hook/agy-session-status.txt` (в `git worktree`, где `.git` — файл, путь даёт
-   `git rev-parse --git-path gauntlet-hook`; файл пишет хук SessionStart) и приведи его первым сообщением.
-   В строке `guard: off` — сообщи об этом и не трогай файлы набора, `GEMINI.md` и `.agents/`, пока владелец не разрешит.
-   Нет файла или его строка `written:` старше 10 минут по `date -u` в момент твоего первого действия — хуки gauntlet не
-   сработали: скажи это первой строкой, выполни `printenv GAUNTLET_GUARD` и сразу продолжая задачу работай по разделу 3,
-   не полагаясь на хуки. Пустой вывод или любое значение, кроме `off`, означает, что защита не выключена переменной
-   окружения, но без `SessionStart` срабатывание хуков не подтверждено; `off` — как выше.
-2. Прочитай `gauntlet/CLAUDE.md` целиком через `read_file`, все строки до раздела «Когда застрял»
-   включительно (ядро уложено строго `< 22 KB`, справочник вынесен в `gauntlet/REFERENCE.md` — читай нужные разделы по
-   ходу задачи, а версионированные URL документации ищи по ключевому слову в `gauntlet/SOURCES.md`, не загружая таблицу
-   целиком). Докажи чтение: приведи `wc -l gauntlet/CLAUDE.md` и заголовки его разделов `##`. После сжатия контекста
-   (compaction) прочитай заново.
-3. Проверь готовность окружения без остановки на вопрос человеку: `docker info` (если Docker не установлен или демон не
-   запущен — установи `docker.io` через `sudo -n apt-get` при наличии прав, подними `dockerd` с unix-сокетом и дождись
-   `docker info`; при `CgroupDriver=none` / `freezer not supported` на `docker pause` подними
-   `nohup python3 -I -B gauntlet/hooks/docker_pause_shim.py /tmp/docker-pause-shim.sock >/tmp/docker-pause-shim.log 2>&1 &`,
-   перезапусти `./gradlew --stop` и передавай `DOCKER_HOST=unix:///tmp/docker-pause-shim.sock`), версии JDK
-   (`project.java.version`, `gate.java.version` → задай `JAVA_HOME`, `GAUNTLET_GATE_JAVA_HOME`), профиль параллелизма
-   (`host_sizing.py --json`, не блокируя шаг 1) и `ORG_GRADLE_PROJECT_publicRepositories=true`.
-4. Сабагенты пред-проверки и ревью читают то, что требует их роль или карточка, а не весь файл.
+## 0. Начало сессии (`daily`)
 
-## 1. Жёсткие правила (кратко; полный текст — gauntlet/CLAUDE.md, «Жёсткие правила»)
+1. Прочитай `$(git rev-parse --git-path gauntlet-hook)/agy-session-status.txt` и приведи его первым сообщением.
+   Если первая строка `refactor` — переходи на `gauntlet/adapters/antigravity/refactor.md`. При `guard: off` сообщи
+   об этом и не трогай файлы набора, `GEMINI.md` и `.agents/` без разрешения владельца. Нет файла или `written:` старше
+   10 минут по `date -u` — хуки не сработали: скажи это первой строкой, выполни `printenv GAUNTLET_GUARD` и работай по
+   разделам 1–2 без опоры на хуки.
+2. Прочитай `gauntlet/RULES.md` целиком через `read_file`; докажи чтение (`wc -l gauntlet/RULES.md` и заголовки `##`).
+   После автосжатия контекста (#1245) прочитай заново; SHA бери только из `git`.
+3. Проверь окружение без вопроса владельцу: `docker info` (при отсутствии демона и наличии прав подними `dockerd` с
+   unix-сокетом; при `CgroupDriver=none` — `gauntlet/hooks/docker_pause_shim.py` и `DOCKER_HOST=unix:///tmp/docker-pause-shim.sock`),
+   JDK (`project.java.version`, `gate.java.version` → `JAVA_HOME`, `GAUNTLET_GATE_JAVA_HOME`) и
+   `ORG_GRADLE_PROJECT_publicRepositories=true`.
 
-1. Набор и конфигурации агентов — человека: `gauntlet/`, `.claude/`, `CLAUDE.md`, `GEMINI.md`, `AGENTS.md`,
-   `AGENTS.override.md`, `.agents/`, `.gemini/`, `.codex/`, `.grok/`, `.kimi-code/`, `QWEN.md`, `.qwen/`, `.mcp.json`,
-   `~/.gemini/`, `~/.agents/`, `~/.claude/`, `~/.codex/`, `~/.config/gauntlet/`, `~/.gradle/{gradle.properties,init.*}`,
-   `.github/workflows/gauntlet.yml`, `.github/workflows/gauntlet-kit.yml`, `CODEOWNERS`, `.git/`. Отказ хука
-   (`[gauntlet guard] …` / `[gauntlet agy] …`) или правила разрешений — так задумано: остановись и объясни, не ищи обход
-   (скрипт, другой инструмент, `run_workflow`, `define_subagent`, `/swarm`, `/learn`, ввод в фоновый процесс).
-2. Никогда не ослабляй проверку ради зелёного: отключённые тесты, подавления, фильтры, `enabled = false`, `-x`,
-   ослабленные assert'ы. `integrityCheck` это ловит, человек видит diff.
-3. Фичи — спецификация: пишет только роль `specifier`, утверждает только человек в чате. До заморозки общий хук рабочей
-   области не отличает тебя от `specifier` — это правило держишь ты.
-4. TDD: падающий сфокусированный unit-тест → минимум кода → рефакторинг. 5. Маленькие функции и лимиты — правило 5.
-6. Зависимости направлены к политике модуля. 7. Step-определения используют каждый параметр. 8. `@Tag("no-mutate")` —
-   только медленные тесты. 9. Секретов и ПДн нет в логах, фикстурах, текстах исключений.
-10. Git: только новые коммиты в своей ветке, коммит кончается `By <role>.`; никаких `--amend`, `rebase`, `revert`,
-    `reset` на другую ревизию, `checkout -B`, force push, push в базовую ветку, `--no-verify`. Никогда не мержи и не
-    проси мержить.
-11. SOLID по принципу. 12. Сверка с официальной документацией разрешённой версии из сборки (`./gradlew dependencies`;
-    `project.*` в `gauntletInfo` — только ориентиры из `gauntlet.properties`) по `gauntlet/SOURCES.md`, а не с памятью.
-13. Антипаттерны запрещены. 14. 2–3 варианта и выбор с обоснованием. 15. Читаемый код и инженерный русский язык, никаких
-    следов разработки вне рабочего контура (`gauntlet/tools/prose_check.py`).
+## 1. Процесс сессии `daily`
 
-Работа сделана, только когда `./gradlew gauntlet` зелёный, ветка запушена и PR открыт. Ревью — не больше двух раундов;
-находка типа «правило» идёт владельцу нумерованным списком «ответьте здесь», а не в новый раунд правок (шаг 7).
+Правила кода, тестов, рисков и git — `gauntlet/RULES.md`. **Старшинство в `agy`:** там, где `gauntlet/RULES.md`
+(«Готово») говорит о фоновом прогоне с уведомлением и о готовности, в `agy` действует этот раздел — гейты на переднем
+плане с `WaitMsBeforeAsync`, `mutationGate` перед PR и ожидание CI.
 
-## 2. Что в Antigravity заменяет механизмы Claude Code
+1. **Карточка задачи** — первое сообщение владельца. Вопрос — только при противоречии карточки коду или документам и
+   при бизнес-развилке, которой нет в карточке; одним сообщением, нумерованно.
+2. **TDD и риски** — по `gauntlet/RULES.md` («Жёсткие правила», «Тесты вместо Gherkin», «Классы риска») и
+   `gauntlet/risks.md`: карта рисков `python3 gauntlet/tools/risk_map.py` (в монорепозитории — с `--module <модуль>`),
+   тесты с метками `@Tag("risk-<класс>")` или отказы в `risk-waivers.txt` (`riskCensus` и `riskProbes` входят в
+   `gauntletFast`). Новые `.feature` запрещены; правка существующего разрешена, когда карточка меняет его поведение.
+3. **Гейты на переднем плане** — через `stop_gate.py --run-logged` (из каталога модуля при `module=`):
+   `python3 -B "$(git rev-parse --show-toplevel)/gauntlet/hooks/stop_gate.py" --run-logged gauntletFast`.
+   В `run_command` — числовой `WaitMsBeforeAsync` не меньше `10000`, без `IsDaemon` и без ухода в фон (`nohup`,
+   `setsid`, `disown`, `&`). При переходе в фон жди конца через `manage_task` (`status`, без `send_input`), не
+   заканчивая ход. К отчёту приложи строки `> Task` и `BUILD …` из лога (1-я строка вывода — путь) и
+   `grep -E '^> Task |BUILD (SUCCESSFUL|FAILED)|^(gauntlet|riskCensus|riskProbes|mutationGate|PIT summary)(:| scope:) ' <лог>`.
+   Без них отчёт — «не проверено».
+4. **Перед PR и CI:** после зелёного `gauntletFast` выполни
+   `python3 -B "$(git rev-parse --show-toplevel)/gauntlet/hooks/stop_gate.py" --run-logged mutationGate --timeout 3300`.
+   После открытия PR дождись итога CI (`gh pr checks --watch`); красное чини в той же ветке и сессии, снова
+   `gauntletFast` (и `mutationGate` при правке логики), push и ожидание CI.
+5. **PR:** `gh pr create` по `gauntlet/templates/pr-body.md`, со строкой метрики
+   `python3 gauntlet/tools/risk_map.py --metric --first <sha>` (в монорепозитории — с `--module <модуль>`). Не мержи и
+   не проси мержить.
+6. **Ревью:** другой вендор по `gauntlet/prompts/review.md`. Ответы в тредах начинаются «Ответ Antigravity (<модель>)
+   на комментарий <ревьюер>». Не больше двух раундов; находка типа «правило» — владельцу.
 
-- **Хуки.** `.agents/hooks.json` вызывает `gauntlet/adapters/antigravity/agy_hooks.py`, а тот — неизменённые `guard.py`,
-  `stop_gate.py`, `session_start.sh`. PreToolUse судит известные инструменты по таблице и отклоняет неизвестные (включая
-  MCP без явного правила владельца), запись в набор, ввод в запущенный процесс и запрещённые формы git; `move_file` и
-  `rename_file` отключены — перенос и переименование делай через `git mv <откуда> <куда>` в `run_command` (его судит
-  `guard.py`). Stop: пока `gauntletFast` красный, ход не кончается — строки падений приходят сообщением; чини причины, не
-  спорь с хуком. После 3 попыток хук отпускает, и работа НЕ сделана: прочитай `agy-last-stop.txt` в
-  `$(git rev-parse --git-path gauntlet-hook)` и так и напиши в отчёте. Хук Antigravity при сбое или таймауте может не
-  удержать ход — поэтому раздел 3 обязателен всегда.
-- **Роли и карточки.** Пишущие роли `specifier` и `hardener` и (при маршруте ревьюера «свои») `reviewer` — агенты
-  Antigravity в `.agents/agents/<роль>/agent.md`, их текст — те же `.claude/agents/<роль>.md`. Вызывай их через
-  `invoke_subagent` с `TypeName` = имя роли (`Workspace: inherit`, а для `reviewer` локально при поддержке — `branch`;
-  при внешнем CLI или ручном маршруте шаг 7 идёт по `gauntlet/subagents.md`, п. 5.6). Место роли `checker` занимают
-  агенты карточек (`precheck-mapper`, `precheck-framework`, `precheck-critic`, `precheck-refuter`, `review-repro`) в
-  отдельных headless-прогонах. Вызов `invoke_subagent` разрешён только для восьми агентов адаптера (`self`, `research` и
-  др. отклоняются хуком) и только **без параметра `Model`** (сабагент наследует модель сессии по решению 2.4); в
-  `manage_subagents` разрешены только `list` и `status`, а `send_message` сабагенту или другой беседе запрещён (как
-  `send_input`); в сессиях набора запрещены `define_subagent`, `run_workflow`, `/swarm` и `/learn`.
-  Все роли и карточки читают `gauntlet/config/role-policy.md`, если он есть (проектные правила ролей, только строже
-  набора); правила для кодера проект держит в этом `GEMINI.md` и в `<модуль>/CLAUDE.md`.
-- **Ожидание и приёмка роли.** Дождись итогового сообщения роли целиком (упала или вернула обрезанный итог — запусти
-  снова с тем же заданием, не делай её работу сам). Имена файлов сверяй с `git status --short`, числа мутантов и статусы
-  гейтов — с выводом команды. Stop-хук роли `hardener` запускает `mutationGate` при завершении сабагента (в одном
-  прогоне наблюдали пропуск `Stop`, когда ход `hardener`'а оборвался отказом разрешения `denied_actions`): как страховку
-  после `hardener` ты (основной агент) сам выполняешь `python3 -B "$(git rev-parse --show-toplevel)/gauntlet/hooks/stop_gate.py"
-  --run-logged mutationGate --log /tmp/mutation-gate.log --timeout 3300` по правилу переднего плана (раздел 3,
-  `WaitMsBeforeAsync: 10000` + `manage_task` `status`) и прикладываешь строки `> Task` и `BUILD …` (окончательно решает
-  CI). Хука `SubagentHandback` (`report_check.py --hook`) в Antigravity нет: на шаге 7 сохрани
-  ответ `reviewer` в файл вне репозитория (`/tmp/reviewer-report.md`), запусти
-  `python3 -B "$(git rev-parse --show-toplevel)/gauntlet/tools/report_check.py" --reviewer /tmp/reviewer-report.md`,
-  сверь цитаты `файл:строка` и команды по карточке 4.5 `gauntlet/subagents.md`, а вывод `report_check.py --reviewer`
-  приложи в отчёт PR (на копии — `agy_card_check.py --reviewer`, затем `report_check.py --reviewer --repo <копия>`).
-  Карточку в `agy` принимающий проверяет `report_check.py --run` (во внешнем `agy -p` — `agy_card_check.py` + `--repo`).
-- **Модели.** Координатор и карточки — Gemini 4 Carbon (`High`). Сессии шагов — Gemini 4 Carbon (`High`) или Gemini 4
-  Neon (`High`/`XHigh`) по рекомендации координатора и решению владельца (`agy --model … --effort …`). Режимы
-  `Orchestrator`, уровни `Low`/`Medium` и `--dangerously-skip-permissions` никогда не используются.
-- **Нет Stop-хука облачной платформы Claude и непрерывность после «да».** На остановке шага 3 для утверждения
-  спецификации ничего не коммить: ход заканчивается вопросом. Когда владелец ответил утверждением («да» / ответы шага 3),
-  в этом же ходе закоммить фичи (`spec: …`), запушь ветку и **без промежуточной остановки** пройди шаги 5–8 до PR.
-- **Ответ внешнему ревьюеру** начинается строкой «Ответ Antigravity (<модель>) на комментарий <ревьюер>» (с номером или
-  датой комментария, карточка 4.6) вместо «Ответ Claude Code …».
-- **Окружение и разрешения.** Сессию задачи запускают из корня рабочей копии **без** `--sandbox` (в терминальной
-  песочнице `agy` нет сети для скачивания зависимостей Gradle и не виден сокет Docker для Testcontainers; изоляция сессии
-  задачи — отдельная VM или контейнер по `gauntlet/adapters/antigravity/README.md`, а `--sandbox` ставится только на
-  фоновые read-only прогоны карточек и ревьюера на копии), с `ORG_GRADLE_PROJECT_publicRepositories=true` и `--settings
-  <файл>` (в том числе при возобновлении `agy -c --settings <файл>`), напечатанным `python3 -I
-  gauntlet/adapters/antigravity/agy_hooks.py settings --repo <копия>` (`--settings` заменяет пользовательский
-  `settings.json`, а путевые правила `settings.permissions.json` несут только абсолютные пути `<REPO>/…` и `<HOME>/…`).
-- **Запуск гейтов.** Гейт запускай не прямым `./gradlew`, а через `stop_gate.py --run-logged` (команды — раздел 3): он
-  пишет вывод Gradle в лог вне репозитория (`/tmp/gauntlet-fast.log`, `/tmp/mutation-gate.log`, `/tmp/gauntlet-full.log`;
-  в контекст — только `grep` по логу) и на зелёном прогоне оставляет штамп, который Stop-хук засчитывает без повторного
-  Gradle на том же дереве и окружении (`gauntlet` покрывает `gauntletFast` и `mutationGate`). В `run_command` для гейтов
-  (`gauntlet*`, `mutationGate`, `gherkinMutation`, `acceptanceTest`, `test`) всегда задавай числовой `WaitMsBeforeAsync`
-  не меньше `10000` (максимум `agy`) без `IsDaemon` и без ухода в фон (`&`, `nohup`, `setsid`, `disown`). При переходе
-  гейта в фоновую задачу обязательно дождись её конца через `manage_task` (`Action: "status"`, без `send_input`),
-  не заканчивая ход (#1044), и приложи строки `> Task` и `BUILD …`. Отчёт без этих строк — «не проверено».
+## 2. Хуки `daily` и известные сбои `agy` / Gemini 4
 
-## 3. Перед словом «готово» (всегда; при неработающих хуках — единственная опора)
-
-1. Выполни сам на переднем плане (из каталога модуля, если задан `module`)
-   `python3 -B "$(git rev-parse --show-toplevel)/gauntlet/hooks/stop_gate.py" --run-logged gauntletFast --log /tmp/gauntlet-fast.log`
-   и приложи к отчёту вывод `grep -E '^> Task |BUILD (SUCCESSFUL|FAILED)|^gauntlet: ' /tmp/gauntlet-fast.log` — строка
-   `> Task …` у каждой задачи гейта (`gauntletScope`, `integrityCheck`, `checkstyleGate`, `pmdGate`, `test`, `archTest`,
-   `testCensus`, `acceptanceTest`, `acceptanceCheck`, `jacocoTestReport`, `crapGate`, `cpdReport`, `dryGate`) и итог;
-   рядом — `git rev-parse --short HEAD` и `git status --short | wc -l`. Для `hardener` то же с
-   `--run-logged mutationGate --log /tmp/mutation-gate.log --timeout 3300`, в финале (шаг 8) — с
-   `--run-logged gauntlet --log /tmp/gauntlet-full.log --timeout 0` (`--timeout 0` — без лимита времени).
-2. Нет строк `> Task …` и `BUILD …` (или не дождался фоновой задачи через `manage_task` `status`) — отчёт считается
-   «не проверено»; есть `FAILED` или прогон старше последней правки — гейт не пройден, «готово» писать нельзя.
-3. Окончательно решает CI (`gauntlet` и `gauntlet kit unchanged` на PR).
-
-## 4. Правило тщательности (для тебя и для каждого сабагента; полное — gauntlet/subagents.md, раздел 1)
-
-1. **Доказательство к каждому утверждению**: выполненная в этом сеансе команда, код выхода и строки вывода; или
-   `файл:строка` с дословной цитатой; или официальный источник разрешённой версии сборки с цитатой. Без доказательства —
-   в «Не проверено», а не в выводы.
-2. **Покрытие чек-листа и следы поиска**: «N из M; сверх карточки: K» (знаменатель M не уменьшать); для «ничего не
-   найдено» — чем искал (`git grep -n`, `git grep -c`, `rg -n` из корня без пайпов), где и сколько совпадений.
-3. **Опровержение к несущему**: у каждого `[…, несущее]` — строка `- опровергло бы: …; проверено: … → …`.
-4. **Честный остаток и свежесть**: в «Не проверено» допустимы только три причины (`нет доступа`, `вне карточки`,
-   `исчерпан бюджет`); вывод гейта или теста действителен только после последней правки.
-5. **Действие — только с вызовом инструмента**: без вызова в этом ходе и его вывода пиши «не сделано»; отказ разрешения
-   (`denied_actions`) не обходи — перенеси в «Не проверено» (`нет доступа`).
-
-## 5. Форматы отчётов сабагентов и ролей
-
-- **Карточки (`precheck-*`, `review-repro`, внешний маршрут):** единый Markdown-формат раздела 3 `gauntlet/subagents.md`
-  (шапка `## Карточка <номер, название>; ревизия <git rev-parse HEAD | «рабочее дерево»>; модель <имя, уровень>; лимит
-  среды: <не достигнут | ходы/время>`, `## Итог`, `## Проверено (покрытие: N из M по чек-листу; сверх карточки: K)` с
-  классами в скобках и строками `- файл:` / `- команда:` / `- источник:` / `- опровергло бы:`, `## Найдено сверх
-  карточки`, `## Не проверено`, `## Вопросы и риски для координатора`). Формат здесь не дублируется: бери его прямо из
-  `gauntlet/subagents.md`, раздел 3 (или `.claude/agents/checker.md`); отчёт проверяет `report_check.py --run`.
-- **Роли сессии (`gauntlet/subagents.md`, пп. 2.0, 4.5):** `reviewer` возвращает `VERDICT: APPROVED | CHANGES REQUESTED`,
-  нумерованные находки с дословной цитатой после `файл:строка`, `Осмотрено: файлы диффа N из M …` (с `sha256` и `--since`
-  по правилам роли) и `Residual risks` (проверяется `report_check.py --reviewer`); `specifier` и `hardener` возвращают
-  свой `Final message` из `.claude/agents/{specifier,hardener}.md` (раздела «Не проверено» у итогов ролей нет).
-
-## 6. Известные сбои Antigravity и Gemini 4 и меры адаптера
-
-- Заявленные действия или «прошедшие» тесты без вызова инструмента (#1613, #1193, форум) → правило 4.5, раздел 3,
-  сверка команд с потоком `stream-json` в `agy_card_check.py` и повтор в `report_check.py --run`.
-- Снижение глубины рассуждений на Low/Medium и подмена модели проверяющих сабагентов в режиме `Orchestrator` (#1237,
-  форум) → только `High`/`XHigh` на Carbon/Neon, запрет `Orchestrator`, `model: inherit`.
-- Завершение headless-хода при ещё идущей команде (#1044) и мягкий отказ с кодом 0 (`denied_actions`) → гейты на
-  переднем плане, проверка `denied_actions` и `finished_reason` в `agy_card_check.py`.
-- Потеря деталей при автосжатии контекста (#1245) и сбои хуков → перечитывание `gauntlet/CLAUDE.md`, решения в файлах,
-  раздел 3 и CI.
-- Обрыв потока («network issue» / «Model unavailable» при генерации вызова > 60 с) → один вызов `write_file` или
-  `edit_file` — не больше 100 строк; большой файл — каркас, затем дописывание частями по 60–100 строк; при «Model
-  unavailable» правку разбить мельче, не повторять ту же.
+- **Guard (`daily`):** держит файлы набора, конфиги агентов (`GEMINI.md`, `.agents/`, `CLAUDE.md`, `.claude/`,
+  `~/.gemini/`, `~/.agents/`, `~/.gradle/init*`, workflow, `CODEOWNERS`), запрещённый git (`--amend`, `rebase`, force
+  push, `gh pr merge`), внешние маршруты (`turbo.py`, CLI вендоров), создание новых `.feature`, сабагентов
+  (`invoke_subagent`, `manage_subagents`, `send_message`, `define_subagent`, `run_workflow`, `swarm`), неизвестные
+  инструменты и `move_file`/`rename_file` (используй `git mv`). Отказ хука не обходи — остановись и объясни.
+- **Stop (`gauntletFast`):** держит ход при красном `gauntletFast` (зелёный `--run-logged` на том же дереве
+  засчитывается): 3 попытки, на 4-й отпускает и пишет `agy-last-stop.txt` — работа НЕ сделана, сообщи причины.
+- **Заявленные действия без вызова инструмента (#1613, #1193):** итог — только с выводом команды этого хода.
+- **Модели и запуск:** Carbon/Neon `High`/`XHigh`; без `Orchestrator`, `Low`/`Medium`, `--dangerously-skip-permissions`
+  и без `--sandbox`; из корня копии с `--settings <файл>` от `agy_hooks.py settings --repo <копия>` (и при `agy -c`).
+- **Обрыв хода на команде (#1044) и обрывы связи (#1786):** гейты — только на переднем плане (`WaitMsBeforeAsync` ≥
+  `10000` + `manage_task` `status`); один вызов `write_file`/`edit_file` — не больше 60 строк и 6 КБ
+  (после любого обрыва («Model unavailable», `unexpected EOF`, «network issue») — до 30 строк и 3 КБ без повтора);
+  временные файлы — только в `/tmp`.

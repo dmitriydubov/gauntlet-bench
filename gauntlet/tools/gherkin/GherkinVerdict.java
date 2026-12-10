@@ -53,8 +53,33 @@ final class GherkinVerdict {
         return verdict(mutantsDir, resultsDir, glue, messages, verifiedCacheFile, slowTop, null, out);
     }
 
+    static final class ColumnKills {
+        final String feature;
+        final int outline;
+        final String scenario;
+        final String column;
+        int killed;
+        int lookupKilled;
+        int line;
+        final Set<String> types = new LinkedHashSet<>();
+
+        ColumnKills(String feature, int outline, String scenario, String column) {
+            this.feature = feature;
+            this.outline = outline;
+            this.scenario = scenario;
+            this.column = column;
+        }
+    }
+
     static int verdict(Path mutantsDir, Path resultsDir, Glue glue, Path messages, Path verifiedCacheFile,
                        int slowTop, Path featureTimingsFile, PrintStream out) throws IOException {
+        return verdict(mutantsDir, resultsDir, glue, messages, verifiedCacheFile, slowTop, featureTimingsFile,
+                Path.of("."), null, out);
+    }
+
+    static int verdict(Path mutantsDir, Path resultsDir, Glue glue, Path messages, Path verifiedCacheFile,
+                       int slowTop, Path featureTimingsFile, Path root, Path allowlistFile, PrintStream out)
+            throws IOException {
         Path manifestFile = mutantsDir.resolve("manifest.tsv");
         if (!Files.isRegularFile(manifestFile)) {
             out.println("Gherkin mutation: no manifest at " + manifestFile + " - nothing to judge.");
@@ -91,6 +116,10 @@ final class GherkinVerdict {
         List<String> survived = new ArrayList<>();
         List<String> errors = new ArrayList<>();
         Set<String> failedFeatures = new HashSet<>();
+        Map<ColumnId, ColumnKills> columns = new LinkedHashMap<>();
+        Path normRoot = (root == null ? Path.of(".") : root).toAbsolutePath().normalize();
+        Map<String, FeatureDoc> parsedDocs = new HashMap<>();
+        Map<String, Map<Integer, Integer>> rowMaps = new HashMap<>();
         for (Map.Entry<String, String[]> e : manifest.entrySet()) {
             String[] f = e.getValue();
             String what = f[1] + ":" + f[2] + " \"" + f[3] + "\" " + f[4] + ": " + f[5] + " -> " + f[6];
@@ -131,8 +160,31 @@ final class GherkinVerdict {
                 killed++;
                 if (o.kind().equals("undefined")) {
                     byUndefinedStep++;
-                } else if (!assertionType(o.type())) {
+                } else if (!assertionType(o.type(), glue)) {
                     byOtherException++;
+                }
+                if (f.length > 9 && f[8].matches("\\d+")) {
+                    int outlineLine = Integer.parseInt(f[8]);
+                    ColumnKills ck = columns.computeIfAbsent(new ColumnId(f[1], outlineLine, f[4]),
+                            k -> new ColumnKills(f[1], outlineLine, f[3], f[4]));
+                    ck.killed++;
+                    List<Outcome> runAttempts = attempts.getOrDefault(e.getKey(), List.of());
+                    boolean allLookup = !runAttempts.isEmpty() && (f[9].equals("context") || f[9].equals("action"))
+                            && uses > 0;
+                    for (Outcome a : runAttempts) {
+                        if (!allLookup) {
+                            break;
+                        }
+                        allLookup = !a.kind().equals("undefined") && !assertionType(a.type(), glue)
+                                && a.line() == uses && a.thrownInGlue();
+                    }
+                    if (allLookup) {
+                        ck.lookupKilled++;
+                        ck.types.add(thrown(o));
+                        if (ck.line <= 0) {
+                            ck.line = sourceLineMap(f, normRoot, parsedDocs, rowMaps).getOrDefault(uses, uses);
+                        }
+                    }
                 }
             }
         }
@@ -151,6 +203,28 @@ final class GherkinVerdict {
                         + "  " + f[1] + ":" + f[2] + " \"" + f[3] + "\"");
             }
         }
+        Path resolvedAllow = allowlistFile == null ? null
+                : (allowlistFile.isAbsolute() ? allowlistFile : normRoot.resolve(allowlistFile));
+        List<Allow> allows = readAllowlist(resolvedAllow);
+        List<String> lookups = new ArrayList<>();
+        int lookupAllowed = 0;
+        for (ColumnKills ck : columns.values()) {
+            if (ck.killed > 0 && ck.lookupKilled == ck.killed) {
+                Path fp = Path.of(ck.feature);
+                Path resolvedFp = fp.isAbsolute() || Files.exists(fp, LinkOption.NOFOLLOW_LINKS)
+                        ? fp : normRoot.resolve(fp);
+                String relFeature = relative(normRoot, resolvedFp);
+                if (allowed(relFeature, ck.outline, "F4", allows)) {
+                    lookupAllowed++;
+                } else {
+                    failedFeatures.add(ck.feature);
+                    lookups.add("GHERKIN LOOKUP " + ck.feature + ":" + ck.outline + " \"" + ck.scenario + "\" "
+                            + ck.column + ": " + ck.killed + " of " + ck.killed + " mutant(s) killed by "
+                            + String.join(", ", ck.types) + " thrown in glue code at the step that first uses it (line "
+                            + ck.line + ") - step code rejects the changed value before the service");
+                }
+            }
+        }
         if (messages != null) {
             order.addAll(runOrder(streams, manifest, controls, attempts, readShardPlan(mutantsDir, manifest, controls)));
             if (errors.isEmpty() && brokenControls.isEmpty() && order.isEmpty()) {
@@ -165,13 +239,16 @@ final class GherkinVerdict {
                 + (byUndefinedStep > 0 ? " (" + byUndefinedStep + " only because no step definition matched the new value)" : "")
                 + (byOtherException > 0 ? " (" + byOtherException + " by a non-assertion exception thrown in a step)" : "")
                 + ", " + survived.size() + " survived, " + errors.size() + " error(s)"
-                + (controls.isEmpty() ? "" : "; " + controls.size() + " control(s) - " + controlsPassed + " passed"));
+                + (controls.isEmpty() ? "" : "; " + controls.size() + " control(s) - " + controlsPassed + " passed")
+                + (lookups.isEmpty() ? "" : "; " + lookups.size() + " lookup column(s)")
+                + (lookupAllowed > 0 ? "; " + lookupAllowed + " lookup column(s) accepted by F4" : ""));
         formatSlowMutants(streams, manifest, controls, mutantsDir, slowTop).forEach(out::println);
         survived.forEach(out::println);
+        lookups.forEach(out::println);
         errors.forEach(out::println);
         brokenControls.forEach(out::println);
         order.forEach(out::println);
-        if (survived.isEmpty() && errors.isEmpty() && brokenControls.isEmpty() && order.isEmpty()) {
+        if (survived.isEmpty() && lookups.isEmpty() && errors.isEmpty() && brokenControls.isEmpty() && order.isEmpty()) {
             out.println("Gherkin mutation: OK");
             return 0;
         }
@@ -180,6 +257,14 @@ final class GherkinVerdict {
             out.println("  that receives the value ignores it or asserts too weakly. Fix the step definition or the");
             out.println("  production code - not the feature file. If the column truly does not matter, the");
             out.println("  specifier should remove it from the Examples (human approval required).");
+        }
+        if (!lookups.isEmpty()) {
+            out.println("  Lookup column: every killed mutant of the column failed at the first step that uses it with a");
+            out.println("  non-assertion exception thrown in glue code, so step code rejects the changed value before it");
+            out.println("  reaches the service. Put the actual values the step sends into Examples (the specifier");
+            out.println("  rewrites the feature, human approval required), pass them into the request and assert the");
+            out.println("  outcome. Only the human can accept a lookup column in gauntlet/config/integrity-allowlist.txt");
+            out.println("  with <feature path glob>:<outline line> F4 (F4 requires :<outline line>; an entry without a line is ignored).");
         }
         if (!errors.isEmpty()) {
             out.println("  Errors: the mutant scenario did not run to a verdict - it failed outside every step (a hook, a");
@@ -380,11 +465,13 @@ final class GherkinVerdict {
         int step = trace.indexOf("✽.");
         if (step >= 0) {
             String before = trace.substring(0, step);
-            if (before.contains(RUNNER) || glue != null && glue.isTransformer(lastFrame(before))) {
+            Frame stepMethod = lastFrame(before);
+            if (before.contains(RUNNER) || glue != null && glue.isTransformer(stepMethod)) {
                 return new Outcome("rejected", type);
             }
             Matcher line = stepLine(id).matcher(trace);
-            return new Outcome("failed", type, line.find(step) ? Integer.parseInt(line.group(1)) : -1);
+            boolean inGlue = glue != null && glue.thrownInGlueCode(before, stepMethod);
+            return new Outcome("failed", type, line.find(step) ? Integer.parseInt(line.group(1)) : -1, inGlue);
         }
         if (trace.contains(RUNNER)) {
             return new Outcome("rejected", type);
@@ -393,11 +480,13 @@ final class GherkinVerdict {
             int sfStep = sf.trace().indexOf("✽.");
             if (sfStep >= 0) {
                 String before = sf.trace().substring(0, sfStep);
-                if (before.contains(RUNNER) || glue != null && glue.isTransformer(lastFrame(before))) {
+                Frame stepMethod = lastFrame(before);
+                if (before.contains(RUNNER) || glue != null && glue.isTransformer(stepMethod)) {
                     return new Outcome("rejected", type);
                 }
                 Matcher line = stepLine(id).matcher(sf.trace());
-                return new Outcome("failed", type, line.find(sfStep) ? Integer.parseInt(line.group(1)) : sf.line());
+                boolean inGlue = glue != null && glue.thrownInGlueCode(before, stepMethod);
+                return new Outcome("failed", type, line.find(sfStep) ? Integer.parseInt(line.group(1)) : sf.line(), inGlue);
             }
             if (sf.trace().contains(RUNNER) || glue != null && glue.hasTransformerFrame(trace + "\n" + sf.trace())) {
                 return new Outcome("rejected", type);
