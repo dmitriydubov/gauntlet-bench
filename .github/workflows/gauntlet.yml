@@ -301,52 +301,56 @@ jobs:
                   pf.write(row + "\n")
                   print(row)
 
+          def opts_definitely_changed(raw):
+              try:
+                  tokens = shlex.split(raw)
+              except ValueError:
+                  return False
+              changed_tokens = (
+                  "-Dorg.gradle.project.gauntlet.scope=changed",
+                  "-Pgauntlet.scope=changed",
+                  "--system-prop=org.gradle.project.gauntlet.scope=changed",
+                  "--project-prop=gauntlet.scope=changed",
+              )
+              i = 0
+              while i < len(tokens):
+                  tok = tokens[i]
+                  if tok in ("-P", "--project-prop") and i + 1 < len(tokens) and "gauntlet.scope" in tokens[i + 1]:
+                      if tokens[i + 1] != "gauntlet.scope=changed":
+                          return False
+                      i += 2
+                      continue
+                  if tok in ("-D", "--system-prop") and i + 1 < len(tokens) and "gauntlet.scope" in tokens[i + 1]:
+                      if tokens[i + 1] != "org.gradle.project.gauntlet.scope=changed":
+                          return False
+                      i += 2
+                      continue
+                  if "gauntlet.scope" in tok and tok not in changed_tokens:
+                      return False
+                  i += 1
+              return True
+
           def resolve_effective_scope():
               ev = os.environ.get("GAUNTLET_EVENT_NAME", "")
               if ev == "schedule":
                   return "all"
               if ev == "workflow_dispatch":
                   return "changed" if os.environ.get("GAUNTLET_INPUT_SCOPE", "") == "changed" else "all"
-              env_scope = os.environ.get("ORG_GRADLE_PROJECT_gauntlet.scope", "").strip()
-              if env_scope and env_scope != "changed":
-                  return "all"
-              scope_opt_vars = ("GRADLE_OPTS", "JAVA_OPTS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
-                                "GAUNTLET_GRADLE_ARGS", "ORG_GRADLE_ARGS")
-              for var in scope_opt_vars:
+              for var in ("GRADLE_OPTS", "JAVA_OPTS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
+                          "JDK_JAVA_OPTIONS", "GAUNTLET_GRADLE_ARGS", "ORG_GRADLE_ARGS"):
                   raw_opts = os.environ.get(var, "")
-                  if not raw_opts:
-                      continue
-                  try:
-                      tokens = shlex.split(raw_opts)
-                  except ValueError:
+                  if raw_opts and not opts_definitely_changed(raw_opts):
                       return "all"
-                  i = 0
-                  while i < len(tokens):
-                      tok = tokens[i]
-                      val = None
-                      if tok == "-Dorg.gradle.project.gauntlet.scope" or tok.startswith("-Dorg.gradle.project.gauntlet.scope="):
-                          val = tok.split("=", 1)[1].strip() if "=" in tok else ""
-                      elif tok == "-Pgauntlet.scope" or tok.startswith("-Pgauntlet.scope="):
-                          val = tok.split("=", 1)[1].strip() if "=" in tok else ""
-                      elif tok.startswith("--project-prop=gauntlet.scope"):
-                          rest = tok[len("--project-prop="):]
-                          val = rest.split("=", 1)[1].strip() if "=" in rest else ""
-                      elif tok.startswith("--system-prop=org.gradle.project.gauntlet.scope"):
-                          rest = tok[len("--system-prop="):]
-                          val = rest.split("=", 1)[1].strip() if "=" in rest else ""
-                      elif tok in ("-P", "--project-prop") and i + 1 < len(tokens):
-                          nxt = tokens[i + 1]
-                          if nxt == "gauntlet.scope" or nxt.startswith("gauntlet.scope="):
-                              val = nxt.split("=", 1)[1].strip() if "=" in nxt else ""
-                              i += 1
-                      elif tok in ("-D", "--system-prop") and i + 1 < len(tokens):
-                          nxt = tokens[i + 1]
-                          if nxt == "org.gradle.project.gauntlet.scope" or nxt.startswith("org.gradle.project.gauntlet.scope="):
-                              val = nxt.split("=", 1)[1].strip() if "=" in nxt else ""
-                              i += 1
-                      if val is not None and val != "changed":
+              for ek, ev_val in os.environ.items():
+                  if "gauntlet.scope" in ek:
+                      val = ev_val.strip()
+                      if ek == "ORG_GRADLE_PROJECT_gauntlet.scope":
+                          if val and val != "changed":
+                              return "all"
+                      elif val != "changed":
                           return "all"
-                      i += 1
+                  if "gauntlet.scope" in ev_val and not opts_definitely_changed(ev_val):
+                      return "all"
               user_home = os.environ.get("GRADLE_USER_HOME") or os.path.expanduser("~/.gradle")
               prop_files = [os.path.join(user_home, "gradle.properties"), "gradle.properties"]
               for d in dirs:
@@ -363,9 +367,14 @@ jobs:
                   gp = parse_java_props(gp_path)
                   if gp is None:
                       return "all"
-                  for key in ("gauntlet.scope", "systemProp.org.gradle.project.gauntlet.scope"):
-                      gs = gp.get(key, "").strip()
-                      if gs and gs != "changed":
+                  for pk, pv in gp.items():
+                      if pk in ("gauntlet.scope", "systemProp.org.gradle.project.gauntlet.scope"):
+                          val = pv.strip()
+                          if val and val != "changed":
+                              return "all"
+                      elif "gauntlet.scope" in pk and pv.strip() != "changed":
+                          return "all"
+                      if "gauntlet.scope" in pv and not opts_definitely_changed(pv):
                           return "all"
               for d in dirs:
                   bp = build_props(d)

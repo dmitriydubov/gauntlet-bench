@@ -346,6 +346,23 @@ def old_from_repo(repo, project, work):
              f"{kit.get('revision', '?')} (fetch the repository, or pass --old). Nothing was changed.")
 
 
+def path_to_utf8(path):
+    """Decodes raw filesystem path bytes as UTF-8, preserving non-UTF-8 bytes via surrogateescape."""
+    return os.fsencode(path).decode("utf-8", "surrogateescape")
+
+
+def utf8_to_path(text):
+    """Converts a UTF-8 (surrogateescaped) string from plan.json back into a native filesystem path."""
+    return os.fsdecode(text.encode("utf-8", "surrogateescape"))
+
+
+def configure_stdio():
+    """Configures stdout/stderr as UTF-8 with surrogateescape so Cyrillic text and raw C-locale path bytes survive."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="surrogateescape")
+
+
 def stage(args):
     if args.old is None:
         holder = tempfile.mkdtemp(prefix="gauntlet-kit-old-")
@@ -367,7 +384,7 @@ def stage(args):
     if shutil.which("git") is None:
         sys.exit("git is not on PATH (kit_update.py merges with git merge-file). Nothing was changed.")
 
-    plan = {"project": project, "files": [], "skipped": [], "gone": []}
+    plan = {"project": path_to_utf8(project), "files": [], "skipped": [], "gone": []}
     report, conflicts, refused = [], [], []
     work = tempfile.mkdtemp(prefix="gauntlet-kit-update-")
     try:
@@ -412,7 +429,7 @@ def stage(args):
     plan["gone"] = [rel for rel in files(old) if rel.startswith("gauntlet/") and not os.path.exists(os.path.join(new, rel))
                     and os.path.lexists(os.path.join(project, rel))]
     os.makedirs(stage_dir, exist_ok=True)
-    with open(os.path.join(stage_dir, PLAN), "w", encoding="utf-8") as f:
+    with open(os.path.join(stage_dir, PLAN), "w", encoding="utf-8", errors="surrogateescape") as f:
         json.dump(plan, f, indent=2, ensure_ascii=False)
         f.write("\n")
     for line in report:
@@ -423,7 +440,10 @@ def stage(args):
             print(f"  {rel}" + (" (renamed in the new kit)" if rel in renamed_from else ""))
     for line in notes:
         print(line)
-    apply_cmd = (f"python3 {os.path.abspath(__file__)} --apply {stage_dir} --project {project}")
+    apply_cmd = (
+        f"python3 {shlex.quote(os.path.abspath(__file__))} "
+        f"--apply {shlex.quote(stage_dir)} --project {shlex.quote(project)}"
+    )
     if conflicts:
         print(f"Staged in {stage_dir} with {len(conflicts)} conflict(s); the project was not changed. Resolve the "
               f"markers in:", file=sys.stderr)
@@ -438,11 +458,12 @@ def stage(args):
 def apply(args):
     stage_dir, project = os.path.abspath(args.apply), os.path.abspath(args.project)
     try:
-        with open(os.path.join(stage_dir, PLAN), encoding="utf-8") as f:
+        with open(os.path.join(stage_dir, PLAN), encoding="utf-8", errors="surrogateescape") as f:
             plan = json.load(f)
     except (OSError, ValueError) as e:
         sys.exit(f"--apply {stage_dir}: no stage of kit_update.py --stage ({e}). Nothing was changed.")
-    if os.path.realpath(plan["project"]) != os.path.realpath(project):
+    plan_project = utf8_to_path(plan["project"])
+    if os.path.realpath(plan_project) != os.path.realpath(project):
         sys.exit(f"--apply {stage_dir}: staged for {plan['project']}, not for {project}. Nothing was changed.")
     problems = []
     for entry in plan["files"]:
@@ -698,9 +719,7 @@ def record_known(project, known):
 
 
 def main():
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
+    configure_stdio()
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--stage", help="directory to stage the update in (new or empty, outside the project)")
     ap.add_argument("--apply", help="a stage directory to move into the project")
