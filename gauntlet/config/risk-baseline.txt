@@ -7,3 +7,8 @@
 #   risk-infra-errors handler <controller class>             the error handler probe of a controller
 # A closed trigger leaves the list: the gates name the entries that are closed or gone, --baseline-prune drops them
 # and --baseline writes the list anew.
+risk-input-cost	src/main/java/com/example/checkout/application/CatalogService.java	private static final Pattern SKU = Pattern.compile("[A-Z0-9-]{1,32}");
+risk-input-cost	src/main/java/com/example/checkout/domain/Money.java	value = new BigDecimal(text.trim());
+risk-infra-errors	src/main/java/com/example/checkout/adapter/web/ApiExceptionHandler.java	@ExceptionHandler(CheckoutException.class)
+risk-infra-errors	src/main/java/com/example/checkout/adapter/web/ApiExceptionHandler.java	@ExceptionHandler(HttpMessageNotReadableException.class)
+risk-infra-errors	src/main/java/com/example/checkout/adapter/web/ApiExceptionHandler.java	@RestControllerAdvice
