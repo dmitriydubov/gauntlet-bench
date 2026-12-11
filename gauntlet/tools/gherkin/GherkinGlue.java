@@ -49,9 +49,133 @@ final class GherkinGlue {
         final List<String> classpath;
         /** class -> the names of its transformer methods -> their lines */
         final Map<String, Map<String, Lines>> classes = new HashMap<>();
+        /** class -> normalized classpath entry (directory or jar) where its .class file was found */
+        final Map<String, Optional<String>> entryByClass = new HashMap<>();
+        /** exception binary name -> whether its superclass chain reaches java.lang.AssertionError */
+        final Map<String, Boolean> assertionTypes = new HashMap<>();
 
         Glue(List<String> classpath) {
             this.classpath = classpath;
+        }
+
+        boolean extendsAssertionError(String binaryName) throws IOException {
+            if (binaryName == null || binaryName.isEmpty()) {
+                return false;
+            }
+            Boolean cached = assertionTypes.get(binaryName);
+            if (cached != null) {
+                return cached;
+            }
+            boolean result = walkSuperclassesForAssertion(binaryName);
+            assertionTypes.put(binaryName, result);
+            return result;
+        }
+
+        boolean walkSuperclassesForAssertion(String startBinaryName) throws IOException {
+            String current = startBinaryName;
+            Set<String> seen = new HashSet<>();
+            while (current != null && !current.isEmpty() && !"java.lang.Object".equals(current) && seen.add(current)) {
+                if ("java.lang.AssertionError".equals(current)) {
+                    return true;
+                }
+                ClassInfo info = findClassInfo(current);
+                if (info != null) {
+                    current = info.superName == null ? null : info.superName.replace('/', '.');
+                    continue;
+                }
+                String resource = current.replace('.', '/') + ".class";
+                if (ClassLoader.getPlatformClassLoader().getResource(resource) != null) {
+                    try {
+                        Class<?> jdkCls = Class.forName(current, false, ClassLoader.getPlatformClassLoader());
+                        return AssertionError.class.isAssignableFrom(jdkCls);
+                    } catch (ClassNotFoundException | SecurityException | LinkageError ignored) {
+                        return false;
+                    }
+                }
+                return false;
+            }
+            return false;
+        }
+
+        ClassInfo findClassInfo(String className) throws IOException {
+            String resource = className.replace('.', '/') + ".class";
+            for (String entry : classpath) {
+                Path root = Path.of(entry);
+                if (Files.isDirectory(root)) {
+                    Path file = root.resolve(resource);
+                    if (Files.isRegularFile(file)) {
+                        return parseClass(Files.readAllBytes(file), file.toString());
+                    }
+                } else if (Files.isRegularFile(root)) {
+                    try (ZipFile jar = new ZipFile(root.toFile())) {
+                        ZipEntry e = jar.getEntry(resource);
+                        if (e != null) {
+                            try (InputStream in = jar.getInputStream(e)) {
+                                return parseClass(in.readAllBytes(), root + "!/" + resource);
+                            }
+                        }
+                    } catch (ZipException ignored) {
+                    }
+                }
+            }
+            return null;
+        }
+
+        /** Whether the topmost non-JDK frame of a step failure trace lies in the same glue classpath entry as the
+         *  step definition's own class (the last frame before "✽."). */
+        boolean thrownInGlueCode(String beforeStepTrace, Frame stepFrame) throws IOException {
+            if (stepFrame == null || stepFrame.className().isEmpty()) {
+                return false;
+            }
+            Frame topNonJdk = null;
+            Matcher m = FRAME.matcher(beforeStepTrace);
+            while (m.find()) {
+                Frame parsed = parseFrame(m.group(1));
+                if (parsed == null || parsed.className().isEmpty()) {
+                    continue;
+                }
+                String resource = parsed.className().replace('.', '/') + ".class";
+                if (ClassLoader.getPlatformClassLoader().getResource(resource) != null) {
+                    continue;
+                }
+                topNonJdk = parsed;
+                break;
+            }
+            if (topNonJdk == null) {
+                return false;
+            }
+            String topEntry = classpathEntryOf(topNonJdk.className());
+            return topEntry != null && topEntry.equals(classpathEntryOf(stepFrame.className()));
+        }
+
+        String classpathEntryOf(String className) throws IOException {
+            Optional<String> cached = entryByClass.get(className);
+            if (cached != null) {
+                return cached.orElse(null);
+            }
+            String found = findClasspathEntryOf(className);
+            entryByClass.put(className, Optional.ofNullable(found));
+            return found;
+        }
+
+        String findClasspathEntryOf(String className) throws IOException {
+            String resource = className.replace('.', '/') + ".class";
+            for (String entry : classpath) {
+                Path root = Path.of(entry);
+                if (Files.isDirectory(root)) {
+                    if (Files.isRegularFile(root.resolve(resource))) {
+                        return root.toAbsolutePath().normalize().toString();
+                    }
+                } else if (Files.isRegularFile(root)) {
+                    try (ZipFile jar = new ZipFile(root.toFile())) {
+                        if (jar.getEntry(resource) != null) {
+                            return root.toAbsolutePath().normalize().toString();
+                        }
+                    } catch (ZipException ignored) {
+                    }
+                }
+            }
+            return null;
         }
 
         /**
@@ -301,6 +425,10 @@ final class GherkinGlue {
                 || type.endsWith("AssertFailedError") || type.endsWith("ComparisonFailure")
                 || type.endsWith("ComparisonFailureWithFacts") || type.endsWith("AssertionErrorWithFacts")
                 || type.endsWith("MultipleFailuresError");
+    }
+
+    static boolean assertionType(String type, Glue glue) throws IOException {
+        return assertionType(type) || glue != null && glue.extendsAssertionError(type);
     }
 
     /** The glue classpath of the verdict: every --glue entry, then the entries of --glue-file; null = none given

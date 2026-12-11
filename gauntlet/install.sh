@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Wires the gauntlet into the project it lives in. Run from the project root:  bash gauntlet/install.sh
 #
-#   gauntlet/claude/settings.json  -> .claude/settings.json           (hooks + permissions; merged if one exists)
+#   gauntlet/claude/settings.json  -> .claude/settings.json           (hooks and permissions; merged if one exists)
 #   gauntlet/claude/agents/*.md    -> .claude/agents/                 (roles; Claude Code only looks there)
 #   gauntlet/ci/gauntlet.yml       -> .github/workflows/gauntlet.yml  (CI gate for pull requests)
 #   gauntlet/ci/gauntlet-kit.yml   -> .github/workflows/gauntlet-kit.yml  (fails a pull request that changes the kit)
-#   CLAUDE.md                      += @gauntlet/CLAUDE.md             (process + rules, loaded every session)
+#   gauntlet/templates/CODEOWNERS  -> .github/CODEOWNERS             (owner of the kit paths; GAUNTLET_CODEOWNER=@name;
+#                                     next to an existing CODEOWNERS as *.gauntlet.new)
+#   CLAUDE.md                      += @gauntlet/RULES.md              (rules of daily work, loaded every session;
+#                                     a 4.x line @gauntlet/CLAUDE.md is replaced in place)
 #
 # Existing files: settings.json is merged in place (the gauntlet's own hooks are refreshed to this version,
 # new ones appended, a second copy of one dropped, user hooks left untouched, permissions united,
@@ -13,7 +16,7 @@
 # is written as *.gauntlet.new for manual merge. Nothing is written outside these paths: a symbolic link at
 # .claude, .claude/settings.json or .claude/agents is refused. The sources under gauntlet/claude and gauntlet/ci
 # are removed afterwards so nothing exists twice. Run this LAST in the install session: from the moment .claude/settings.json
-# holds the hooks they are live and gauntlet/ becomes read-only for agents.
+# holds the hooks they are live in the refactor mode (GAUNTLET_MODE=refactor) and gauntlet/ becomes read-only for agents.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -29,10 +32,57 @@ modules=$(sed -En 's#^[[:space:]]*module([[:space:]]*[=:][[:space:]]*|[[:space:]
 for required in gauntlet/claude/settings.json gauntlet/claude/agents/specifier.md gauntlet/claude/agents/hardener.md \
                 gauntlet/claude/agents/reviewer.md gauntlet/claude/agents/checker.md gauntlet/ci/gauntlet.yml \
                 gauntlet/ci/gauntlet-kit.yml gauntlet/tools/report_check.py gauntlet/tools/prose_check.py \
-                gauntlet/tools/symbol_map.py gauntlet/tools/docs_registry.py; do
+                gauntlet/tools/symbol_map.py gauntlet/tools/docs_registry.py gauntlet/tools/risk_map.py gauntlet/tools/ci_status.py gauntlet/risks.md \
+                gauntlet/hooks/mode.sh gauntlet/hooks/session_start.sh gauntlet/RULES.md gauntlet/REFACTOR.md \
+                gauntlet/prompts/task-card.md gauntlet/prompts/review.md gauntlet/templates/task-card.md \
+                gauntlet/templates/pr-body.md gauntlet/templates/CODEOWNERS \
+                gauntlet/adapters/antigravity/refactor.md; do
   [ -f "$required" ] || { echo "$required is missing - incomplete kit unpack? Nothing was changed." >&2; exit 1; }
 done
 command -v python3 >/dev/null || { echo "python3 is required (hooks and the settings merge)" >&2; exit 1; }
+# The owner written into CODEOWNERS: a user (@name, also an Enterprise Managed User @name_shortcode) or a team
+# (@org/team), as GitHub reads them. A malformed value would be an invalid line GitHub skips - no owner at all - so it
+# is refused before anything is changed. The whole value must match: a line break or any other text is refused.
+codeowner=${GAUNTLET_CODEOWNER-}
+# a login: letters, digits and single hyphens, no hyphen at either end, at most 39 characters; an Enterprise Managed
+# Users login ends in _ and a shortcode of 3-8 letters or digits; a team is @org/team
+owner_re='^@([A-Za-z0-9]+(-[A-Za-z0-9]+)*)((_[A-Za-z0-9]{3,8})|(/[A-Za-z0-9._-]+))?$'
+if [ -n "$codeowner" ] && ! { [[ $codeowner =~ $owner_re ]] && [ "${#BASH_REMATCH[1]}" -le 39 ] \
+    && { [ -z "${BASH_REMATCH[4]}" ] || [ $(( ${#BASH_REMATCH[1]} + ${#BASH_REMATCH[4]} )) -le 39 ]; }; }; then
+  echo "GAUNTLET_CODEOWNER=$codeowner is not a GitHub @user or @org/team. Nothing was changed." >&2; exit 1
+fi
+# The revision of the kit and the SHA-256 of its bundle go into .claude/.gauntlet-manifest.json, so kit_update.py of a
+# later revision finds the installed bundle by them. GAUNTLET_BUNDLE=<gauntlet-kit-bundle.md> names the bundle (the
+# update, INSTALL.md step 0); the commands of the root README.md leave the same record in gauntlet/claude/bundle.json.
+if ! GAUNTLET_BUNDLE_INFO=$(python3 - <<'PY'
+import hashlib, json, os, re, sys
+REVISION = re.compile(r"^# .*\(ревизия (\S+) от (\S+)\)$")
+bundle = os.environ.get("GAUNTLET_BUNDLE", "")
+if bundle:
+    try:
+        with open(bundle, "rb") as f:
+            data = f.read()
+        m = REVISION.match(data.split(b"\n", 1)[0].decode("utf-8"))
+    except (OSError, UnicodeDecodeError):
+        m = None
+    if not m or b"\n===== BEGIN FILE " not in data:
+        sys.exit(f"GAUNTLET_BUNDLE={bundle} is not a gauntlet bundle (no revision line or no files)")
+    print(json.dumps({"revision": m.group(1), "date": m.group(2), "bundle_sha256": hashlib.sha256(data).hexdigest()}))
+elif os.path.isfile("gauntlet/claude/bundle.json"):
+    try:
+        with open("gauntlet/claude/bundle.json", encoding="utf-8") as f:
+            info = json.load(f)
+        ok = isinstance(info, dict) and all(isinstance(info.get(k), str) for k in ("revision", "bundle_sha256"))
+    except (OSError, ValueError):
+        ok = False
+    if not ok:
+        sys.exit("gauntlet/claude/bundle.json does not hold the revision and bundle_sha256 of the kit")
+    print(json.dumps(info))
+PY
+); then
+  echo "Nothing was changed." >&2; exit 1
+fi
+export GAUNTLET_BUNDLE_INFO
 # A listed build that is not there is refused, not warned about: the hooks would watch a directory where nothing
 # changes and let every stop pass without Gradle, while CI fails the same commit.
 missing=
@@ -138,6 +188,7 @@ GAUNTLET_MOD_COUNT="$mod_count" GAUNTLET_EXISTED="$existed" python3 - <<'PY'
 import json, os, re, shlex
 
 INTERPRETERS = {"python", "python3", "bash", "sh", "zsh", "dash", "ksh"}
+MODE_SCRIPT = "gauntlet/hooks/mode.sh"          # the mode check every kit hook but SessionStart runs first
 SAFE_INTERP_FLAGS = {"-I", "-B", "-u", "-E", "-s", "-IB", "-BI"}
 
 VALUE_OPTIONS = ("--task", "--max-attempts", "--timeout")
@@ -165,8 +216,10 @@ def stop_gate_options(args):
 def hook_key(managed, args):
     # What a managed call is FOR. One script serves several purposes: `stop_gate.py --task gauntletFast` and a
     # user's `stop_gate.py --task integrationTest` are different hooks, and only the first is ours to refresh.
-    if managed in ("gauntlet/hooks/guard.py", "gauntlet/hooks/session_start.sh"):
+    if managed == "gauntlet/hooks/guard.py":
         return os.path.basename(managed) if not args else None
+    if managed == "gauntlet/hooks/session_start.sh":            # 4.x: no arguments; 5.0: --mode
+        return os.path.basename(managed) if args in ([], ["--mode"]) else None
     if managed == "gauntlet/tools/report_check.py":
         return "report_check.py --hook" if args == ["--hook"] else None
     if managed != "gauntlet/hooks/stop_gate.py":
@@ -212,6 +265,9 @@ def gkey(entry):
         except ValueError:
             return None
         exec_form = False
+    return tokens_key(tokens, exec_form)
+
+def tokens_key(tokens, exec_form):
     if not tokens:
         return None
     if os.path.basename(tokens[0]) in INTERPRETERS:
@@ -227,6 +283,10 @@ def gkey(entry):
         return None
     if not exec_form and any(re.search(r"[\r\n;|&<>`]|\$\(", t) for t in rest):
         return None       # a compound user command (hook && auditor, redirection) is not ours to rewrite
+    if managed == MODE_SCRIPT:
+        # 5.0: `bash mode.sh python3 <hook> [args]` is the same hook as the bare `python3 <hook> [args]` of 4.x, so an
+        # upgrade replaces the 4.x entry with the wrapped one instead of adding a second copy
+        return tokens_key(rest, exec_form) if rest else None
     return hook_key(managed, rest)
 
 def scale(event, hook, n):
@@ -407,10 +467,13 @@ STOCK_SHA256 = {
 
 manifest_path = ".claude/.gauntlet-manifest.json"
 prior_files = {}
+manifest = {}
 if os.path.isfile(manifest_path):
     try:
         with open(manifest_path, encoding="utf-8") as f:
             loaded = json.load(f)
+        if isinstance(loaded, dict):
+            manifest = loaded
         if isinstance(loaded, dict) and isinstance(loaded.get("files"), dict):
             prior_files = loaded["files"]
     except (OSError, ValueError):
@@ -466,30 +529,230 @@ for src, dst, kind in items:
         known.append(src_sha)
     new_files[dst] = known
 
+manifest["files"] = new_files
+bundle_info = os.environ.get("GAUNTLET_BUNDLE_INFO", "")
+if bundle_info:
+    manifest["kit"] = json.loads(bundle_info)
+    print(f"  recorded kit {manifest['kit']['revision']} (bundle sha256 {manifest['kit']['bundle_sha256'][:12]}...) "
+          f"in {manifest_path}")
+elif "kit" not in manifest:
+    print(f"  note   the kit revision is not recorded in {manifest_path}: GAUNTLET_BUNDLE=<gauntlet-kit-bundle.md> "
+          "records it for kit_update.py")
 with open(manifest_path, "w", encoding="utf-8") as f:
-    json.dump({"files": new_files}, f, indent=2, ensure_ascii=False)
+    json.dump(manifest, f, indent=2, ensure_ascii=False)
     f.write("\n")
 PY
-if [ -f CLAUDE.md ]; then
-  if grep -q "^@gauntlet/CLAUDE.md" CLAUDE.md; then
-    echo "  kept   CLAUDE.md (already imports gauntlet/CLAUDE.md)"
-  else
-    printf '\n@gauntlet/CLAUDE.md\n' >> CLAUDE.md
-    echo "  added  @gauntlet/CLAUDE.md to CLAUDE.md"
-  fi
+# 5.0: the owner's paths are guarded on GitHub. GitHub reads the first CODEOWNERS it finds in .github/, the root and
+# docs/; an existing one in any of them is the project's and stays as it is - the kit's version goes next to it.
+codeowners=
+for candidate in .github/CODEOWNERS CODEOWNERS docs/CODEOWNERS; do
+  if [ -e "$candidate" ] || [ -L "$candidate" ]; then codeowners=$candidate; break; fi
+done
+if [ -n "$codeowners" ]; then
+  target="$codeowners.gauntlet.new"
 else
-  printf '@gauntlet/CLAUDE.md\n' > CLAUDE.md
+  target=.github/CODEOWNERS
+fi
+rendered=$(mktemp)
+if [ -n "$codeowner" ]; then
+  sed "s#@<owner>#$codeowner#g" gauntlet/templates/CODEOWNERS > "$rendered"
+else
+  cp gauntlet/templates/CODEOWNERS "$rendered"
+fi
+# the real directory of a path (docs/ may be a symbolic link), to delete nothing outside the project
+inside_project() {
+  local real
+  real=$(cd "$(dirname "$1")" 2>/dev/null && pwd -P) || return 1
+  case "$real/" in "$(pwd -P)/"*) return 0 ;; *) return 1 ;; esac
+}
+if [ -n "$codeowners" ] && [ ! -L "$codeowners" ] && cmp -s "$rendered" "$codeowners"; then
+  # a re-run: the file is the kit's own, as this install writes it; a stale copy next to it goes
+  if [ ! -e "$codeowners.gauntlet.new" ] && [ ! -L "$codeowners.gauntlet.new" ]; then
+    :
+  elif inside_project "$codeowners.gauntlet.new"; then
+    rm -f "$codeowners.gauntlet.new"
+  else
+    echo "  refused to delete $codeowners.gauntlet.new (its directory lies outside the project)" >&2
+  fi
+  echo "  kept   $codeowners (already current)"
+elif [ -L "$target" ] || [ -L "$(dirname "$target")" ]; then
+  echo "  refused $target (a symbolic link; nothing is written through it)" >&2
+else
+  mkdir -p "$(dirname "$target")"
+  cp "$rendered" "$target"
+  if [ -n "$codeowners" ]; then
+    echo "  review $target (merge the kit's owners into $codeowners; the existing file is untouched)"
+  else
+    echo "  added  $target"
+  fi
+  [ -n "$codeowner" ] || echo "  WARNING: $target names @<owner>: replace it with the owner (GAUNTLET_CODEOWNER=@name), GitHub skips the line otherwise"
+fi
+rm -f "$rendered"
+# 5.0: every session loads the short rules of daily work, gauntlet/RULES.md; gauntlet/PROCESS.md is read by the refactor
+# mode through gauntlet/REFACTOR.md and by the Antigravity adapter. The 4.x import line is replaced in place, every other
+# line of the file stays as it is (bytes, line ends, order); a file without the import gets it as its first line, which
+# lies outside any code block whatever the rest of the file holds.
+if [ -f CLAUDE.md ]; then
+  python3 - <<'PY'
+import re
+OLD, NEW = b"@gauntlet/CLAUDE.md", b"@gauntlet/RULES.md"
+BOM = b"\xef\xbb\xbf"
+# Claude Code skips imports in fenced code blocks and code spans. As in CommonMark: a fence opens with ``` or ~~~ (a
+# backtick fence has no backtick in its info string), closes with the same character, as long or longer and nothing
+# after it, and an unclosed fence runs to the end of the file; a code span opens with a run of n backticks and closes
+# with the next run of exactly n inside the same paragraph (it may span lines); a run without its closer is text.
+FENCE = re.compile(rb"^ {0,3}(`{3,}|~{3,})")
+TICKS = re.compile(rb"`+")
+with open("CLAUDE.md", "rb") as f:
+    data = f.read()
+bom = BOM if data.startswith(BOM) else b""
+lines = data[len(bom):].splitlines(keepends=True)
+
+
+def fenced_lines(lines):
+    """Indexes of the lines that belong to a fenced code block, fences included."""
+    inside, fence = set(), None
+    for i, line in enumerate(lines):
+        body = line.rstrip(b"\r\n")
+        mark = FENCE.match(body)
+        if fence is None:
+            if mark and not (mark.group(1)[:1] == b"`" and b"`" in body[mark.end():]):
+                fence = mark.group(1)
+                inside.add(i)
+            continue
+        inside.add(i)
+        if mark and mark.group(1)[:1] == fence[:1] and len(mark.group(1)) >= len(fence) and not body[mark.end():].strip():
+            fence = None
+    return inside
+
+
+def span_lines(lines, fenced):
+    """Indexes of the lines that lie wholly inside a code span opened on an earlier line of the same paragraph."""
+    inside, paragraph = set(), []
+
+    def close(paragraph):
+        text = b"".join(lines[i] for i in paragraph)
+        starts, offset = [], 0
+        for i in paragraph:
+            starts.append(offset)
+            offset += len(lines[i])
+        pos = 0
+        while True:
+            run = TICKS.search(text, pos)
+            if run is None:
+                return
+            closer = next((m for m in TICKS.finditer(text, run.end()) if len(m.group()) == len(run.group())), None)
+            if closer is None:
+                pos = run.end()
+                continue
+            for k, i in enumerate(paragraph):
+                if starts[k] >= run.end() and starts[k] + len(lines[i]) <= closer.start():
+                    inside.add(i)
+            pos = closer.end()
+
+    for i, line in enumerate(lines):
+        if i in fenced or not line.strip():
+            close(paragraph)
+            paragraph = []
+        else:
+            paragraph.append(i)
+    close(paragraph)
+    return inside
+
+
+fenced = fenced_lines(lines)
+code = fenced | span_lines(lines, fenced)
+out, has_new, replaced = [], False, False
+for i, line in enumerate(lines):
+    body = line.rstrip(b"\r\n")
+    if i not in code and body.rstrip(b" \t") in (OLD, NEW):
+        body = body.rstrip(b" \t")
+        replaced = replaced or body == OLD
+        if has_new:                 # one import is enough: a second one, or the old one next to the new, goes
+            continue
+        has_new = True
+        line = NEW + line[len(line.rstrip(b"\r\n")):]       # the line end stays, the trailing blanks go
+    out.append(line)
+if not has_new:
+    eol = b"\r\n" if lines and lines[0].endswith(b"\r\n") else b"\n"
+    out = [NEW + eol] + ([eol] if out else []) + out
+with open("CLAUDE.md", "wb") as f:
+    f.write(bom + b"".join(out))
+if replaced:
+    print("  updated CLAUDE.md (@gauntlet/CLAUDE.md -> @gauntlet/RULES.md)")
+elif has_new:
+    print("  kept   CLAUDE.md (already imports gauntlet/RULES.md)")
+else:
+    print("  added  @gauntlet/RULES.md to CLAUDE.md (as its first line)")
+PY
+else
+  printf '@gauntlet/RULES.md\n' > CLAUDE.md
   echo "  added  CLAUDE.md"
 fi
-chmod +x gauntlet/hooks/*.py gauntlet/hooks/*.sh gauntlet/tools/report_check.py gauntlet/tools/prose_check.py gauntlet/tools/symbol_map.py gauntlet/tools/docs_registry.py gauntlet/tools/turbo.py gauntlet/install.sh 2>/dev/null || true
+chmod +x gauntlet/hooks/*.py gauntlet/hooks/*.sh gauntlet/tools/report_check.py gauntlet/tools/prose_check.py gauntlet/tools/symbol_map.py gauntlet/tools/docs_registry.py gauntlet/tools/turbo.py gauntlet/tools/risk_map.py gauntlet/tools/ci_status.py gauntlet/install.sh 2>/dev/null || true
 rm -rf gauntlet/claude gauntlet/ci
 echo "  moved  gauntlet/claude and gauntlet/ci into place (sources removed)"
 
 cat <<'NEXT'
 
-Done. The hooks are live from now on: gauntlet/, .claude/, CLAUDE.md, the kit's workflows and the other agent
-tools' files (AGENTS.md, .codex/, .mcp.json and more - gauntlet/README.md, section 5) are read-only for agents.
+Done. gauntlet/, .claude/, CLAUDE.md, CODEOWNERS, the kit's workflows and the other agent tools' files
+(AGENTS.md, .codex/, .mcp.json and more - gauntlet/README.md, section 5) belong to the owner from now on. With
+GAUNTLET_MODE=refactor the hooks are live and keep them read-only for agents; in the daily mode (GAUNTLET_MODE unset)
+the hooks stay off, and GitHub guards these paths: the check `gauntlet kit unchanged` and the review of Code Owners.
 Remaining steps (gauntlet/INSTALL.md): `git add -A`, commit, push, open the PR. After the merge the human makes
 the checks `gauntlet` and `gauntlet kit unchanged` required for the base branch on GitHub, with GitHub Actions as
-their source (gauntlet/README.md, section 5).
+their source, and turns on "Require review from Code Owners" (gauntlet/README.md, section 5).
 NEXT
+if [ -e GEMINI.md ] || [ -L GEMINI.md ] || [ -e .agents ] || [ -L .agents ]; then
+  cat <<'AGY'
+
+Antigravity adapter detected (root GEMINI.md or .agents/ present; install.sh does not overwrite them):
+copy gauntlet/adapters/antigravity/project/ into the repository root and run verify:
+  cp gauntlet/adapters/antigravity/project/GEMINI.md GEMINI.md
+  mkdir -p .agents && cp -R gauntlet/adapters/antigravity/project/.agents/. .agents/
+  env -u GAUNTLET_GUARD python3 -I gauntlet/adapters/antigravity/agy_hooks.py verify
+AGY
+fi
+python3 - <<'PY' || true
+import json, shutil, subprocess
+
+def repo_visibility():
+    if shutil.which("gh") is None:
+        return "unknown"
+    try:
+        r = subprocess.run(
+            ["gh", "api", "repos/{owner}/{repo}"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    if r.returncode != 0:
+        return "unknown"
+    try:
+        data = json.loads(r.stdout)
+    except ValueError:
+        return "unknown"
+    if not isinstance(data, dict):
+        return "unknown"
+    vis = data.get("visibility")
+    priv = data.get("private")
+    if vis in ("private", "internal") or priv is True:
+        return "private"
+    if vis == "public" or priv is False:
+        return "public"
+    return "unknown"
+
+vis = repo_visibility()
+if vis == "public":
+    print("\nPublic repository detected: configure a GitHub Actions policy for .github/workflows/gauntlet-kit.yml "
+          "allowing\npull_request_target (Settings -> Actions -> Policies, or REST POST "
+          "/repos/{owner}/{repo}/actions/policies with\nX-GitHub-Api-Version: 2026-03-10 - see gauntlet/INSTALL.md, "
+          "step 8); without it, `gauntlet kit unchanged` will not\nstart on PRs.")
+elif vis == "unknown":
+    print("\nIf this repository is public on GitHub: configure a GitHub Actions policy for "
+          ".github/workflows/gauntlet-kit.yml\nallowing pull_request_target (Settings -> Actions -> Policies, or REST "
+          "POST /repos/{owner}/{repo}/actions/policies\nwith X-GitHub-Api-Version: 2026-03-10 - see "
+          "gauntlet/INSTALL.md, step 8); without it, `gauntlet kit unchanged` will\nnot start on PRs. Private and "
+          "internal repositories do not need this.")
+PY

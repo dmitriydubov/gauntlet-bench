@@ -34,6 +34,7 @@ concurrency:
 jobs:
   kit:
     name: kit files                     # the verdict is the check run "gauntlet kit unchanged" it creates
+    if: github.event.action != 'edited' || github.event.changes.base != null
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

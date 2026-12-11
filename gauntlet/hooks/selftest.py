@@ -1694,7 +1694,7 @@ def guard_tests(repo):
     expect_allow(repo, "specifier writes draft", "specifier", "Write", file_path=feature, content="# language: ru\n")
     expect_deny(repo, "main agent writes feature", "main", "Write", file_path=feature, content="x")
     expect_deny(repo, "specifier writes code", "specifier", "Write", file_path=M + "src/main/java/A.java", content="x")
-    expect_deny(repo, "specifier edits gauntlet", "specifier", "Edit", file_path="gauntlet/CLAUDE.md", old_string="a", new_string="b")
+    expect_deny(repo, "specifier edits gauntlet", "specifier", "Edit", file_path="gauntlet/PROCESS.md", old_string="a", new_string="b")
     expect_allow(repo, "specifier bash on features", "specifier", "Bash", command=f"cp /tmp/x.feature {feature}")
     expect_deny(repo, "main bash on features", "main", "Bash", command=f"sed -i 's/10/20/' {feature}")
     expect_deny(repo, "hardener writes feature", "hardener", "Write", file_path=feature, content="x")
@@ -1902,7 +1902,11 @@ def release_4_15_guard_tests(repo):
     # --- 3.3 the gates through --run-logged: the coder's step 8 and the hardener's mutationGate are allowed, the hook's
     #     state directory stays the hooks' own
     run_logged = 'python3 -B "$(git rev-parse --show-toplevel)/gauntlet/hooks/stop_gate.py" --run-logged '
-    for agent, command in (("main", run_logged + "gauntlet --log /tmp/gauntlet-full.log --timeout 0"),
+    for agent, command in (("main", run_logged + "gauntlet --timeout 0"),
+                           ("main", run_logged + "gauntletFast"),
+                           ("hardener", run_logged + "mutationGate --timeout 3300"),
+                           ("reviewer", run_logged + "gauntletFast"),
+                           ("main", run_logged + "gauntlet --log /tmp/gauntlet-full.log --timeout 0"),
                            ("main", run_logged + "gauntletFast --log /tmp/gauntlet-fast.log"),
                            ("hardener", run_logged + "mutationGate --log /tmp/mutation-gate.log --timeout 3300")):
         expect_allow(repo, f"run-logged: {agent} {command.split('--run-logged ')[1]}", agent, "Bash", command=command)
@@ -2214,6 +2218,78 @@ def guard_phase(repo):
     release_4_15_guard_tests(repo)
     review_round_3_guard_tests(repo)
     release_4_16_guard_tests(repo)
+    release_5_1_guard_tests(repo)
+
+
+def release_5_1_guard_tests(repo):
+    """Revision 5.1, the baseline of the old code: `risk_map.py --baseline` and `--baseline-prune` rewrite
+    gauntlet/config/risk-baseline.txt, a file of the owner, and the guard refuses them to every role, the main agent
+    included, in every form it reads turbo.py in. The other modes of the script - the map, the census, the metric -
+    only read and write under build/: allowed to every role, like the reading of the list itself. --out, --report and
+    --declarations outside build/ of the build - the owner's list, an agent's settings, a link out of build/, the
+    build/ of the root for a module - are refused to every role, as the script refuses them itself."""
+    top = '"$(git rev-parse --show-toplevel)/gauntlet/tools/risk_map.py"'
+    baseline = (f"python3 -B {top} --baseline", "python3 gauntlet/tools/risk_map.py --baseline",
+                "python3 -I -B gauntlet/tools/risk_map.py --baseline --module core",
+                "gauntlet/tools/risk_map.py --baseline", "./gauntlet/tools/risk_map.py --module core --baseline",
+                "timeout 60 python3 gauntlet/tools/risk_map.py --baseline", "cd core && python3 ../gauntlet/tools/risk_map.py "
+                "--baseline", "bash -lc 'python3 gauntlet/tools/risk_map.py --baseline'",
+                "python3 -m gauntlet.tools.risk_map --baseline", "PYTHONPATH=gauntlet/tools python3 -m risk_map --baseline",
+                "python3 gauntlet/tools/risk_map.py --debt /tmp/risk-debt.txt --baseline",
+                "echo --baseline | xargs python3 gauntlet/tools/risk_map.py",
+                "python3 -c 'import sys; sys.path.insert(0, \"gauntlet/tools\"); import risk_map; risk_map.main([\"--baseline\"])'",
+                "python3 -c 'from risk_map import run_baseline'", "python3 gauntlet/tools/risk_map.py --baseline-prune",
+                "python3 -I -B gauntlet/tools/risk_map.py --baseline-prune --module core",
+                "python3 -m gauntlet.tools.risk_map --module core --baseline-prune",
+                "python3 -c 'import risk_map; risk_map.main([\"--baseline-prune\"])'")
+    for agent in ("main", "checker", "reviewer", "specifier", "hardener", "Explore", "general-purpose"):
+        for command in baseline:
+            expect_reason(repo, f"[{agent}] the baseline is the owner's: {command}",
+                          ("risk_map.py --baseline", "gauntlet/config/risk-baseline.txt", "the owner runs them"),
+                          agent, "Bash", command=command)
+    link = os.path.join(repo, "build", "agent")
+    os.makedirs(os.path.dirname(link), exist_ok=True)
+    os.symlink(os.path.join("..", ".claude"), link)
+    try:
+        outside = ((f"python3 -B {top} --census --all --report /tmp/risk-census.md", "--report", "/tmp/risk-census.md",
+                    "build"),
+                   ("python3 gauntlet/tools/risk_map.py --all --out gauntlet/config/risk-baseline.txt", "--out",
+                    "gauntlet/config/risk-baseline.txt", "build"),
+                   ("python3 gauntlet/tools/risk_map.py --census --all --report=.claude/settings.json", "--report",
+                    ".claude/settings.json", "build"),
+                   ("python3 gauntlet/tools/risk_map.py --all --declarations build/agent/settings.json",
+                    "--declarations", ".claude/settings.json", "build"),
+                   ("timeout 60 python3 -m gauntlet.tools.risk_map --module core --all --out build/risk-map.json", "--out",
+                    "build/risk-map.json", "core/build"),
+                   ("cd core && python3 ../gauntlet/tools/risk_map.py --all --report ../build/risk-census.md", "--report",
+                    "build/risk-census.md", "core/build"))
+        for agent in ("main", "checker", "hardener"):
+            for command, option, written, build in outside:
+                expect_reason(repo, f"[{agent}] risk_map.py writes under build/ of the build only: {command}",
+                              (f"`risk_map.py {option}` writes {written}, outside {build}/ of its build",
+                               "gauntlet/risks.md"), agent, "Bash", command=command)
+            expect_reason(repo, f"[{agent}] risk_map.py writes a path the guard sees",
+                          ("`risk_map.py --out` writes a path the guard does not see", "spell the path out"),
+                          agent, "Bash", command='python3 gauntlet/tools/risk_map.py --all --out "$OUT"')
+            expect_reason(repo, f"[{agent}] inline code that runs risk_map.py with --out",
+                          ("Inline code that runs risk_map.py with --out, --report or --declarations",),
+                          agent, "Bash", command="python3 -c 'import sys; sys.path.insert(0, \"gauntlet/tools\"); "
+                                                 "import risk_map; risk_map.main([\"--all\", \"--out\", \"/tmp/m.json\"])'")
+    finally:
+        os.remove(link)
+    neighbours = (f"python3 -B {top} --all", f"python3 -B {top} --census --all --report build/gauntlet/risk/risk-census.md",
+                  "python3 gauntlet/tools/risk_map.py --module core --all --out core/build/gauntlet/risk-map.json",
+                  "cd core && python3 ../gauntlet/tools/risk_map.py --all --declarations build/gauntlet/scope.txt",
+                  "python3 gauntlet/tools/risk_map.py --base origin/main",
+                  "python3 gauntlet/tools/risk_map.py --metric --first 0f3a --base origin/main",
+                  "python3 -B gauntlet/tools/risk_map.py --module core --all",
+                  "cat gauntlet/config/risk-baseline.txt", "grep -n baseline gauntlet/tools/risk_map.py",
+                  "grep -c risk-race gauntlet/config/core/risk-baseline.txt", 'echo "risk_map.py --baseline"',
+                  "python3 gauntlet/tools/symbol_map.py --symbol run_baseline",
+                  "cat build/gauntlet/risk/risk-debt.txt build/gauntlet/risk/probe/report/risk-debt.txt")
+    for agent in ("main", "checker", "reviewer", "hardener"):
+        for command in neighbours:
+            expect_allow(repo, f"[{agent}] the risk map and its neighbours: {command}", agent, "Bash", command=command)
 
 
 def release_4_16_guard_tests(repo):
@@ -2900,6 +2976,24 @@ def text_match_tests(repo):
     for command in ("cp ~/.env .env.local", 'cp "$HOME/.env" .env.local', "ls ~/.codex 2>/dev/null; mkdir -p /tmp/x",
                     'mkdir -p "$TMPDIR/x"'):
         expect_allow(repo, f"a variable in a write, workaround: {command}", "main", "Bash", command=command)
+    inline_hint = ("inline code is judged by its whole text: a protected path or name anywhere in it is a refusal, "
+                   "whatever it really writes. To read, use the file read or search tool (or `cat`, `rg`, `sed -n`); "
+                   "to write a file outside the protected paths, use the file write or edit tool")
+    var_hint = "the written path comes from a variable or a substitution: spell the path out"
+    for label, cmd in (("python3 -c", "python3 -c \"print(open('gauntlet/PROCESS.md').read())\""),
+                       ("heredoc", "python3 - <<'EOF'\nprint(open('gauntlet/PROCESS.md').read())\nEOF")):
+        expect_reason(repo, f"inline code refusal carries hint ({label})",
+                      ("Human-owned files and the specification change only through the human.", inline_hint),
+                      "main", "Bash", command=cmd)
+    for label, agent, cmd in (("variable", "main", "D=/tmp/out; cp gauntlet/PROCESS.md $D/"),
+                              ("substitution", "main", "cp gauntlet/PROCESS.md $(mktemp -d)/"),
+                              ("scoped variable", "hardener", "D=/tmp/out; cp gauntlet/PROCESS.md $D/"),
+                              ("subst in source", "main", "cp /tmp/$(echo a) gauntlet/x")):
+        expect_reason(repo, f"unresolved written path refusal carries hint ({label})", (var_hint,),
+                      agent, "Bash", command=cmd)
+    expect_allow(repo, "subst in source to unprotected path", "main", "Bash", command="cp /tmp/$(echo a) /tmp/out")
+    expect_reason(repo, "--run-logged in shell background refused", ("run_in_background",),
+                  "main", "Bash", command="python3 gauntlet/hooks/stop_gate.py --run-logged gauntletFast &")
 
 
 def switch_tests(repo):
@@ -3055,7 +3149,7 @@ def switch_tests(repo):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copy2(src, dst)
     write(fresh, ".claude/settings.json", "{}\n")
-    write(fresh, "CLAUDE.md", "@gauntlet/CLAUDE.md\n")
+    write(fresh, "CLAUDE.md", "@gauntlet/RULES.md\n")
     git(fresh, "add", "-A")
     git(fresh, "commit", "-qm", "install kit")
     for command in ("git switch main", "git checkout --detach origin/main", "git switch before/gauntlet"):
@@ -3226,7 +3320,8 @@ def stop_tests(repo):
 
 
 LOGGED_GRADLEW = FAKE_GRADLEW.replace('echo "fake gradle $*"\n', 'echo "fake gradle $*"\necho "$*" >> build/calls\n'
-                                      '[ -f build/slow ] && sleep 2\n').replace(
+                                      '[ -f build/slow ] && sleep 2\n'
+                                      '[ -f build/make-log-dir ] && mkdir -p "$(cat build/make-log-dir)"\n').replace(
     "exit $code\n", "[ \"$code\" = 0 ] && echo 'BUILD SUCCESSFUL in 1s'\nexit $code\n")
 
 
@@ -3393,6 +3488,60 @@ def logged_green_tests(repo):
         os.remove(os.path.join(repo, M + "build/gauntlet/fake-exit"))
         check(f"logged green: a red {red} takes the stamp of the green {green} with it",
               g.returncode == 0 and r.returncode != 0 and s.returncode == 2 and calls() > before, r.stderr + s.stderr)
+    # 4.19.0: unwritable --log returns 2 with no stamp anywhere; default path (0700) works per checkout and refuses links
+    write(repo, order, "package x; class Order { int roLog; }\n")
+    g = logged("gauntlet", timeout=0)
+    ro_log = os.path.join(root, "ro-foreign.log")
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    if is_root:
+        # root bypasses 0444 file permissions; turning target into a directory during Gradle causes EISDIR on write()
+        for b in builds:
+            write(repo, b + "build/make-log-dir", ro_log)
+    else:
+        with open(ro_log, "w") as f:
+            f.write("> Task :gauntletScope\nBUILD SUCCESSFUL\n")
+        os.chmod(ro_log, 0o444)
+    r_ro = run_hook(repo, "stop_gate.py", {}, args=("--run-logged", "gauntletFast", "--log", ro_log, "--module", module))
+    if is_root:
+        for b in builds:
+            os.remove(os.path.join(repo, b + "build/make-log-dir"))
+        if os.path.isdir(ro_log):
+            os.rmdir(ro_log)
+    else:
+        os.chmod(ro_log, 0o644)
+    check("logged green: unwritable --log exits 2 and leaves no stamp anywhere",
+          g.returncode == 0 and r_ro.returncode == 2 and "cannot write the log" in r_ro.stderr
+          and "exit code: 2" in r_ro.stdout.splitlines()
+          and not os.path.exists(ro_log + ".stamp.json")
+          and not any(n.startswith("logged-green-") for n in os.listdir(state)), r_ro.stdout + r_ro.stderr)
+    xdg = os.path.join(root, "xdg-run")
+    os.mkdir(xdg, 0o700)
+    os.chmod(xdg, 0o700)
+    r_def = run_hook(repo, "stop_gate.py", {}, env={"XDG_RUNTIME_DIR": xdg},
+                     args=("--run-logged", "gauntletFast", "--module", module))
+    def_log = r_def.stdout.splitlines()[0] if r_def.stdout.splitlines() else ""
+    user_dir = os.path.join(xdg, f"gauntlet-{os.getuid()}")
+    r_vg = run_hook(repo, "stop_gate.py", {}, env={"XDG_RUNTIME_DIR": xdg},
+                    args=("--verify-green", "gauntletFast", "--module", module))
+    wt2 = os.path.join(root, "wt-def-2")
+    git(repo, "worktree", "add", "--detach", "-q", wt2, "HEAD")
+    r_vg2 = subprocess.run([sys.executable, "-I", "-B", os.path.join(wt2, "gauntlet/hooks/stop_gate.py"),
+                            "--verify-green", "gauntletFast", "--module", module],
+                           cwd=wt2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                           env=dict(os.environ, XDG_RUNTIME_DIR=xdg))
+    git(repo, "worktree", "remove", "--force", wt2)
+    check("logged green: default log path is 0700, printed on line 1, and isolated per checkout",
+          r_def.returncode == 0 and os.path.isfile(def_log) and (os.lstat(user_dir).st_mode & 0o7777) == 0o700
+          and r_vg.returncode == 0 and r_vg2.returncode == 1, r_def.stdout + r_def.stderr)
+    bad_xdg = os.path.join(root, "xdg-link")
+    os.mkdir(bad_xdg, 0o700)
+    os.chmod(bad_xdg, 0o700)
+    os.symlink(xdg, os.path.join(bad_xdg, f"gauntlet-{os.getuid()}"))
+    before = calls()
+    r_sym = run_hook(repo, "stop_gate.py", {}, env={"XDG_RUNTIME_DIR": bad_xdg},
+                     args=("--run-logged", "gauntletFast", "--module", module))
+    check("logged green: symlink at default gauntlet-<uid> dir is refused before Gradle",
+          r_sym.returncode == 2 and calls() == before, r_sym.stderr)
     for b in builds:
         write(repo, b + "gradlew", FAKE_GRADLEW)
     git(repo, "checkout", "-q", "--", ".")

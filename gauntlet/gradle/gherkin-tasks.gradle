@@ -400,7 +400,9 @@ tasks.register('gherkinMutation', Exec) {
         def runTask = tasks.getByName('gherkinMutantsRun') as Test
         verifiedMutantsStamp.delete()
         args '--slow-top', resolveGherkinSlowTop().toString(),
-                '--feature-timings', featureTimingsFile.absolutePath
+                '--feature-timings', featureTimingsFile.absolutePath,
+                '--root', projectDir.absolutePath,
+                '--allowlist', configFile('integrity-allowlist.txt').absolutePath
         args '--glue-file', pathList('glue-classpath', glueClasspath.files*.absolutePath)
         if (!verifiedCacheOff(runTask)) {
             def envStamp = computeMutantEnvStamp(runTask)

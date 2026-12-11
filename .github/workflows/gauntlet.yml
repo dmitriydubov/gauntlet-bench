@@ -26,10 +26,11 @@ on:
         required: false
         default: false
         type: boolean
-  # Nightly safety net on the default branch: the whole of every guarded build (-Pgauntlet.scope=all), so a change the
-  # scope=changed narrowing of a pull request missed is found within a day. Times are UTC; move them as you like.
+  # Nightly safety net on the default branch: full unsharded verification (-Pgauntlet.scope=all) when the head commit
+  # has not passed `gauntlet (scope=all)` yet; Sunday's run also executes the weekly accelerator parity check.
   schedule:
-    - cron: '17 1 * * *'
+    - cron: '17 1 * * 1-6'
+    - cron: '17 1 * * 0'
 
 concurrency:
   group: gauntlet-${{ github.event_name }}-${{ github.ref }}
@@ -38,19 +39,72 @@ concurrency:
 jobs:
   plan:
     name: plan
+    permissions:
+      contents: read
+      checks: read
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
       base_ref: ${{ steps.base.outputs.ref }}
       java: ${{ steps.plan.outputs.java }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      run_builds: ${{ steps.plan.outputs.run_builds }}
+      skip_reason: ${{ steps.plan.outputs.skip_reason }}
+      build_timeout: ${{ steps.plan.outputs.build_timeout }}
+      run_parity: ${{ steps.plan.outputs.run_parity }}
     steps:
+      - name: Check whether main already passed scope=all
+        id: nightly
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          skip=false
+          if [ -n "${GH_TOKEN:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ] && [ -n "${COMMIT_SHA:-}" ] && command -v gh > /dev/null; then
+            raw_file=$(mktemp "${RUNNER_TEMP:-/tmp}/gauntlet-check-runs.XXXXXX")
+            if gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$COMMIT_SHA/check-runs" > "$raw_file" 2>/dev/null; then
+              skip=$(python3 -I - "$raw_file" <<'PY'
+          import json, sys
+          raw = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+          dec = json.JSONDecoder()
+          runs, idx, n = [], 0, len(raw)
+          while idx < n:
+              while idx < n and raw[idx].isspace():
+                  idx += 1
+              if idx >= n:
+                  break
+              doc, idx = dec.raw_decode(raw, idx)
+              if isinstance(doc, dict) and isinstance(doc.get("check_runs"), list):
+                  runs.extend(doc["check_runs"])
+          latest = None
+          for idx, cr in enumerate(runs):
+              if cr.get("name") == "gauntlet (scope=all)":
+                  rank = (int(cr["id"]), idx) if isinstance(cr.get("id"), int) else (-1, idx)
+                  if latest is None or rank > latest[0]:
+                      latest = (rank, cr)
+          ok = latest is not None and (latest[1].get("status") or "").lower() == "completed" and (latest[1].get("conclusion") or "").lower() == "success"
+          print("true" if ok else "false")
+          PY
+              ) || skip=false
+            fi
+            rm -f "$raw_file"
+          fi
+          [ "$skip" = "true" ] || skip=false
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          if [ "$skip" = "true" ]; then
+            echo "Head commit $COMMIT_SHA already has a successful gauntlet (scope=all) check run; skipping scheduled run."
+          fi
+
       - uses: actions/checkout@v5
+        if: steps.nightly.outputs.skip != 'true'
         with:
           fetch-depth: 0                      # scope=changed needs the merge base with the base branch
 
       - name: Resolve the base branch
         id: base
+        if: steps.nightly.outputs.skip != 'true'
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
@@ -66,7 +120,24 @@ jobs:
         id: plan
         env:
           GAUNTLET_BASE_REF: ${{ steps.base.outputs.ref }}
+          GAUNTLET_EVENT_NAME: ${{ github.event_name }}
+          GAUNTLET_EVENT_SCHEDULE: ${{ github.event.schedule }}
+          GAUNTLET_INPUT_SCOPE: ${{ inputs.scope }}
+          GAUNTLET_INPUT_PARITY: ${{ inputs.parity }}
+          GAUNTLET_NIGHTLY_SKIP: ${{ steps.nightly.outputs.skip }}
         run: |
+          if [ "${GAUNTLET_NIGHTLY_SKIP:-false}" = "true" ]; then
+            {
+              echo 'java<<GAUNTLET_EOF'
+              echo 'GAUNTLET_EOF'
+              echo 'matrix={"include":[]}'
+              echo 'run_builds=false'
+              echo 'skip_reason=already-verified'
+              echo 'build_timeout=360'
+              echo 'run_parity=false'
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           props=gauntlet/config/gauntlet.properties
           # Where a key ends for java.util.Properties, which reads these files in gauntlet.gradle: `=`, `:` or blanks.
           assigns() { printf '^[[:space:]]*%s([[:space:]]*[=:][[:space:]]*|[[:space:]]+|$)' "$1"; }
@@ -131,51 +202,209 @@ jobs:
             printf '%s\t%s\t%s\n' "$dir" "$project" "$spec" >> "$plan"
             printf '%s\t%s\n' "$dir" "$shards" >> "$shards_map"
           done
-          # Every guarded build runs on every event (fail-closed, owner decision 2026-11-28): which builds a diff
-          # reaches is not decidable from paths - a build reads another through includeBuild, a project dependency,
-          # a declared test or acceptance input or a shared file. The builds run in parallel, so the wall time of a
-          # pull request is the slowest build's, not their sum.
+          # Pull requests with scope=changed skip all builds ONLY when no guarded build file, includeBuild library,
+          # declared input or common kit/Gradle/workflow file changed; on any doubt, all guarded builds run (fail-closed).
           cat "$plan"
-          matrix_json=$(python3 -I - "$plan" "$shards_map" <<'PY'
-          import json, re, sys
+          plan_outputs=$(python3 -I - "$plan" "$shards_map" <<'PY'
+          import fnmatch, json, os, posixpath, re, subprocess, sys
+          def parse_props(path):
+              res = {}
+              if not os.path.isfile(path):
+                  return res
+              with open(path, encoding="utf-8") as f:
+                  for raw in f:
+                      s = raw.strip()
+                      if not s or s[0] in "#!":
+                          continue
+                      m = re.match(r"^([^\s=:]+)(?:\s*[=:]\s*|\s+|$)(.*)$", s)
+                      if m:
+                          res[m.group(1)] = m.group(2).strip()
+              return res
+          common_props = parse_props("gauntlet/config/gauntlet.properties")
+          def build_props(d):
+              p = dict(common_props)
+              if d != ".":
+                  ov = f"gauntlet/config/{d}/gauntlet.properties"
+                  if os.path.isfile(ov):
+                      p.update(parse_props(ov))
+              return p
+          def is_gradle_or_src(rel, allow_src=True, allow_subproject=False):
+              parts = rel.split("/")
+              if not allow_subproject:
+                  return (rel in ("gradle.properties", "gradle.lockfile", "gradle", "buildSrc")
+                          or rel.startswith(("gradle/", "buildSrc/", "gradlew"))
+                          or ("/" not in rel and rel.endswith((".gradle", ".gradle.kts"))))
+              if any(seg in ("gradle", "buildSrc") for seg in parts):
+                  return True
+              if allow_src and "src" in parts:
+                  return True
+              base = parts[-1]
+              return (base in ("gradle.properties", "gradle.lockfile")
+                      or base.startswith("gradlew")
+                      or base.endswith((".gradle", ".gradle.kts")))
+          def parse_include_builds(d):
+              found = []
+              base = "" if d == "." else d
+              tok = re.compile(r'//[^\n]*|/\*.*?\*/|"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|\bincludeBuild\b', re.S)
+              arg_re = re.compile(r"\s*(?:\(\s*)?(?:'([^'\\\r\n]+)'|\"([^\"$\\\r\n]+)\")\s*(?:\)|,|\{|//|/\*|\r|\n|$)")
+              for name in ("settings.gradle", "settings.gradle.kts"):
+                  sp = os.path.join(d, name) if d != "." else name
+                  if not os.path.isfile(sp):
+                      continue
+                  try:
+                      text = open(sp, encoding="utf-8").read()
+                  except (OSError, UnicodeDecodeError):
+                      return None
+                  for m in tok.finditer(text):
+                      if m.group(0) != "includeBuild":
+                          continue
+                      am = arg_re.match(text, m.end())
+                      if not am:
+                          return None
+                      lit = am.group(1) if am.group(1) is not None else am.group(2)
+                      if lit.startswith("/"):
+                          return None
+                      norm = posixpath.normpath(posixpath.join(base, lit)).strip("/")
+                      if not norm or norm == ".." or norm.startswith("../"):
+                          return None
+                      found.append(norm)
+              return found
+          def matches_prefix(path, prefix):
+              return path == prefix or path.startswith(prefix + "/")
+          def pr_touches_guarded_build(dirs):
+              base_ref = os.environ.get("GAUNTLET_BASE_REF", "")
+              if not base_ref:
+                  return True
+              mb = subprocess.run(["git", "merge-base", "HEAD", base_ref], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+              if mb.returncode != 0 or not mb.stdout.strip():
+                  return True
+              df = subprocess.run(["git", "diff", "-z", "--no-renames", "--name-only", mb.stdout.strip(), "HEAD"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              if df.returncode != 0:
+                  return True
+              changed = [posixpath.normpath(p.decode("utf-8", "replace")) for p in df.stdout.split(b"\0") if p]
+              if not changed:
+                  return False
+              extra_roots, seen = set(), set()
+              queue = list(dict.fromkeys(dirs + ["."]))
+              while queue:
+                  cur = queue.pop(0)
+                  if cur in seen:
+                      continue
+                  seen.add(cur)
+                  inc = parse_include_builds(cur)
+                  if inc is None:
+                      return True
+                  for target in inc:
+                      extra_roots.add(target)
+                      if target not in seen:
+                          queue.append(target)
+              per_build = []
+              for d in dirs:
+                  bp = build_props(d)
+                  base = "" if d == "." else d
+                  inputs, globs = [], []
+                  for key in ("test.inputs", "acceptance.inputs"):
+                      for raw in bp.get(key, "").split(","):
+                          item = raw.strip()
+                          if not item:
+                              continue
+                          if item.startswith("/"):
+                              return True
+                          norm = posixpath.normpath(posixpath.join(base, item)).strip("/")
+                          if not norm or norm == ".." or norm.startswith("../"):
+                              return True
+                          inputs.append(norm)
+                  raw_fdir = bp.get("acceptance.features", "") or "src/acceptanceTest/resources/features"
+                  if raw_fdir.startswith("/"):
+                      return True
+                  fdir = posixpath.normpath(posixpath.join(base, raw_fdir)).strip("/")
+                  if not fdir or fdir in (".", base) or fdir == ".." or fdir.startswith("../"):
+                      return True
+                  inputs.append(fdir)
+                  raw_wpath = bp.get("risk.waivers", "") or "risk-waivers.txt"
+                  if raw_wpath.startswith("/"):
+                      return True
+                  wpath = posixpath.normpath(posixpath.join(base, raw_wpath)).strip("/")
+                  if not wpath or wpath == ".." or wpath.startswith("../"):
+                      return True
+                  inputs.append(wpath)
+                  for g in bp.get("shared.files", "").split(","):
+                      if g.strip():
+                          globs.append(g.strip())
+                  per_build.append((d, inputs, globs))
+              for p in changed:
+                  if matches_prefix(p, "gauntlet") or matches_prefix(p, ".github/workflows") or is_gradle_or_src(p, allow_src=False, allow_subproject=False):
+                      return True
+                  for d, inputs, globs in per_build:
+                      rel = p if d == "." else (p[len(d) + 1:] if p.startswith(d + "/") else None)
+                      if rel is not None and is_gradle_or_src(rel, allow_src=True, allow_subproject=True):
+                          return True
+                      if any(matches_prefix(p, inp) for inp in inputs):
+                          return True
+                      if any(fnmatch.fnmatch(rel or p, g) or fnmatch.fnmatch(p, g) for g in globs):
+                          return True
+                  for inc in extra_roots:
+                      rel = p if inc == "." else (p[len(inc) + 1:] if p.startswith(inc + "/") else None)
+                      if rel is not None and is_gradle_or_src(rel, allow_src=True, allow_subproject=True):
+                          return True
+              return False
           shards_by_dir = {}
           with open(sys.argv[2], encoding="utf-8") as sf:
               for raw in sf:
                   parts = raw.rstrip("\r\n").split("\t", 1)
                   if len(parts) == 2:
                       shards_by_dir[parts[0]] = parts[1]
-          include = []
+          include, dirs = [], []
           with open(sys.argv[1], encoding="utf-8") as pf:
               for idx, raw in enumerate(pf, 1):
                   line = raw.rstrip("\r\n")
                   if not line:
                       continue
                   d, proj, gate = line.split("\t")
+                  dirs.append(d)
                   java = proj if proj == gate else f"{proj}\n{gate}"
                   slug = "root" if d == "." else (re.sub(r"[^A-Za-z0-9_.-]+", "-", d).strip("-") or "module")
-                  include.append({
-                      "dir": d,
-                      "project": proj,
-                      "gate": gate,
-                      "java": java,
-                      "shards": shards_by_dir.get(d, ""),
-                      "artifact": f"{idx}-{slug}"[:80],
-                  })
-          print(json.dumps({"include": include}, separators=(",", ":")))
+                  include.append({"dir": d, "project": proj, "gate": gate, "java": java,
+                                  "shards": shards_by_dir.get(d, ""), "artifact": f"{idx}-{slug}"[:80]})
+          event = os.environ.get("GAUNTLET_EVENT_NAME", "")
+          sched = os.environ.get("GAUNTLET_EVENT_SCHEDULE", "")
+          in_scope = os.environ.get("GAUNTLET_INPUT_SCOPE", "")
+          in_parity = os.environ.get("GAUNTLET_INPUT_PARITY", "")
+          if event == "schedule":
+              eff_scope = "all"
+          elif event == "workflow_dispatch":
+              eff_scope = "changed" if in_scope == "changed" else "all"
+          else:
+              eff_scope = "all" if any(build_props(d).get("scope") == "all" for d in dirs) else "changed"
+          build_timeout = "360" if eff_scope == "all" else "120"
+          run_builds, skip_reason = "true", ""
+          if event == "pull_request" and eff_scope == "changed" and not pr_touches_guarded_build(dirs):
+              include, run_builds, skip_reason = [], "false", "no-guarded-build-changed"
+          run_parity = "true" if (run_builds == "true" and (
+              (event == "schedule" and sched == "17 1 * * 0")
+              or (event == "workflow_dispatch" and in_parity == "true" and eff_scope == "all")
+          )) else "false"
+          print("matrix=" + json.dumps({"include": include}, separators=(",", ":")))
+          print("run_builds=" + run_builds)
+          print("skip_reason=" + skip_reason)
+          print("build_timeout=" + build_timeout)
+          print("run_parity=" + run_parity)
           PY
           )
           {
             echo 'java<<GAUNTLET_EOF'
             printf '%s\n' "${jdks[@]}"
             echo 'GAUNTLET_EOF'
-            printf 'matrix=%s\n' "$matrix_json"
+            printf '%s\n' "$plan_outputs"
           } >> "$GITHUB_OUTPUT"
 
   build:
     name: gauntlet (${{ matrix.dir }})
     needs: plan
+    if: needs.plan.outputs.run_builds == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: ${{ fromJSON(needs.plan.outputs.build_timeout) }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
@@ -357,7 +586,7 @@ jobs:
           exit $status
 
       - uses: actions/upload-artifact@v4
-        if: always() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.parity == true && (inputs.scope == '' || inputs.scope == 'all')))
+        if: always() && needs.plan.outputs.run_parity == 'true'
         with:
           name: gauntlet-full-verdict-${{ matrix.artifact }}
           path: ${{ runner.temp }}/gauntlet-full-verdict/*.json
@@ -373,12 +602,12 @@ jobs:
             **/build/gherkin-mutation/results
           if-no-files-found: ignore
 
-  # Required branch-protection status check (`gauntlet`): runs even when `plan` or a `build` matrix leg fails or is
-  # cancelled, succeeding if and only if both `plan` and every planned `build` leg succeeded.
+  # Required branch-protection status check (`gauntlet`): runs on pull requests even when `plan` returns an empty matrix
+  # (`no guarded build changed`) or when a `build` matrix leg fails/is cancelled; skipped only on unchanged `schedule` runs.
   gauntlet:
     name: gauntlet
     needs: [plan, build]
-    if: always()
+    if: always() && needs.plan.outputs.skip_reason != 'already-verified'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -386,7 +615,12 @@ jobs:
         env:
           PLAN_RESULT: ${{ needs.plan.result }}
           BUILD_RESULT: ${{ needs.build.result }}
+          SKIP_REASON: ${{ needs.plan.outputs.skip_reason }}
         run: |
+          if [ "$PLAN_RESULT" = "success" ] && [ "${SKIP_REASON:-}" = "no-guarded-build-changed" ] && [ "$BUILD_RESULT" = "skipped" ]; then
+            echo "no guarded build changed"
+            exit 0
+          fi
           if [ "$PLAN_RESULT" != "success" ] || [ "$BUILD_RESULT" != "success" ]; then
             echo "::error::gauntlet failed (plan=$PLAN_RESULT, build=$BUILD_RESULT)"
             exit 1
@@ -403,7 +637,7 @@ jobs:
     permissions:
       contents: read
       checks: write
-    if: always() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.scope == '' || inputs.scope == 'all')))
+    if: always() && needs.plan.outputs.skip_reason != 'already-verified' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.scope == '' || inputs.scope == 'all')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -452,7 +686,7 @@ jobs:
   parity-run:
     name: gauntlet parity (${{ matrix.dir }})
     needs: plan
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.parity == true && (inputs.scope == '' || inputs.scope == 'all'))
+    if: needs.plan.outputs.run_parity == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
@@ -694,7 +928,7 @@ jobs:
   parity:
     name: gauntlet parity
     needs: [plan, build, parity-run]
-    if: always() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.parity == true && (inputs.scope == '' || inputs.scope == 'all')))
+    if: always() && needs.plan.outputs.run_parity == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

@@ -65,7 +65,8 @@ public final class GherkinCli {
                         Path.of(opts.getOrDefault("--results", "build/gherkin-mutation/results")),
                         glue(glue, opts.get("--glue-file")), optionalPath(opts, "--messages"),
                         optionalPath(opts, "--verified-cache"), parseOptionInt(opts, "--slow-top", 10, 0),
-                        optionalPath(opts, "--feature-timings"), out);
+                        optionalPath(opts, "--feature-timings"),
+                        Path.of(opts.getOrDefault("--root", ".")), optionalPath(opts, "--allowlist"), out);
                 case "no-skipped" -> noSkipped(Path.of(opts.getOrDefault("--results", "build/test-results/acceptanceTest")),
                         optionalPath(opts, "--features"), new Census(optionalPath(opts, "--messages"),
                                 Path.of(opts.getOrDefault("--root", ".")), optionalPath(opts, "--allowlist")),

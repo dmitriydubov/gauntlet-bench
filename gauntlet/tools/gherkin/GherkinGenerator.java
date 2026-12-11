@@ -182,7 +182,8 @@ final class GherkinGenerator {
             Files.writeString(outDir.resolve("all-cached.tsv"),
                     cachedMutants + "\t" + cachedControls + "\n", StandardCharsets.UTF_8);
             Files.write(outDir.resolve("manifest.tsv"),
-                    List.of("id\tfeature\tline\tscenario\tkey\toriginal\tmutated\tuses"), StandardCharsets.UTF_8);
+                    List.of("id\tfeature\tline\tscenario\tkey\toriginal\tmutated\tuses\toutline\tuses_kind"),
+                    StandardCharsets.UTF_8);
             out.println("Gherkin mutation: verified cache matched all " + cachedPlans.size()
                     + " feature file(s) in scope (" + cachedMutants + " mutant(s) + " + cachedControls
                     + " control(s) already verified on current runtime) - 0 remaining"
@@ -307,20 +308,21 @@ final class GherkinGenerator {
                     String.valueOf(plan.mutants()), String.valueOf(plan.controls())));
         }
         List<String> manifest = new ArrayList<>();
-        manifest.add("id\tfeature\tline\tscenario\tkey\toriginal\tmutated\tuses");
+        manifest.add("id\tfeature\tline\tscenario\tkey\toriginal\tmutated\tuses\toutline\tuses_kind");
         for (Mutant m : mutants) {
             List<String> text = render(m);
             Files.write(shardDirOfDoc.getOrDefault(m.feature(), outDir).resolve(m.id() + ".feature"),
                     text, StandardCharsets.UTF_8);
+            FirstUse use = firstUseInfo(m, text);
             manifest.add(String.join("\t", m.id(), tsv(m.feature().path), String.valueOf(m.examples().rowLines.get(m.row())),
                     tsv(m.scenario().name), tsv(m.key()), tsv(m.original()), tsv(m.mutated()),
-                    String.valueOf(firstUse(m, text))));
+                    String.valueOf(use.line()), String.valueOf(m.scenario().line), use.kind()));
         }
         for (Control c : controls) {
             Files.write(shardDirOfDoc.getOrDefault(c.feature(), outDir).resolve(c.id() + ".feature"),
                     render(c), StandardCharsets.UTF_8);
             manifest.add(String.join("\t", c.id(), tsv(c.feature().path), String.valueOf(c.examples().rowLines.get(c.row())),
-                    tsv(c.scenario().name), CONTROL_KEY, "", "", ""));
+                    tsv(c.scenario().name), CONTROL_KEY, "", "", "", "", ""));
         }
         Files.write(outDir.resolve("manifest.tsv"), manifest, StandardCharsets.UTF_8);
         if (verifiedCacheFile != null) {
@@ -437,7 +439,12 @@ final class GherkinGenerator {
      * step frame; a step that failed on an earlier line failed for a reason the changed value cannot have caused.
      */
     static int firstUse(Mutant m, List<String> lines) {
+        return firstUseInfo(m, lines).line();
+    }
+
+    static FirstUse firstUseInfo(Mutant m, List<String> lines) {
         Keywords kw = LANGUAGES.get(m.feature().language);
+        StepKinds kinds = STEP_KINDS.get(m.feature().language);
         String outline = "  " + kw.outline().get(0) + ": MUTANT " + m.id() + " | ";
         String examplesHeader = kw.examples().get(0) + ":";
         String placeholder = "<" + m.key() + ">";
@@ -446,6 +453,7 @@ final class GherkinGenerator {
             start++;
         }
         int step = 0;
+        String kind = null;
         String docString = null;
         for (int i = start + 1; i < lines.size(); i++) {
             String t = gherkinStrip(lines.get(i));
@@ -459,12 +467,36 @@ final class GherkinGenerator {
                 break;
             } else if (isStepLine(t, kw)) {
                 step = i + 1;
+                String own = stepOwnKind(t, kinds);
+                kind = own != null ? own : (kind != null ? kind : "context");
             }
             if (step > 0 && lines.get(i).contains(placeholder)) {
-                return step;
+                return new FirstUse(step, kind);
             }
         }
-        return 0;
+        return new FirstUse(0, "");
+    }
+
+    static String stepOwnKind(String trimmed, StepKinds kinds) {
+        if (kinds == null) {
+            return null;
+        }
+        for (String s : kinds.context()) {
+            if (trimmed.startsWith(s)) {
+                return "context";
+            }
+        }
+        for (String s : kinds.action()) {
+            if (trimmed.startsWith(s)) {
+                return "action";
+            }
+        }
+        for (String s : kinds.outcome()) {
+            if (trimmed.startsWith(s)) {
+                return "outcome";
+            }
+        }
+        return null;
     }
 
     /**

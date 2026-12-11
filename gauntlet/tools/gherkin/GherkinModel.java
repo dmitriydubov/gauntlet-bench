@@ -41,6 +41,20 @@ final class GherkinModel {
                     List.of("Дано ", "Допустим ", "Пусть ", "Если ", "Когда ", "То ", "Тогда ", "Затем ",
                             "И ", "А ", "Но ", "Иначе ", "Также ", "К тому же ", "* ")));
 
+    record StepKinds(List<String> context, List<String> action, List<String> outcome) {
+    }
+
+    static final Map<String, StepKinds> STEP_KINDS = Map.of(
+            "en", new StepKinds(List.of("Given "), List.of("When "), List.of("Then ")),
+            "ru", new StepKinds(List.of("Дано ", "Допустим ", "Пусть "), List.of("Когда ", "Если "),
+                    List.of("Тогда ", "То ", "Затем ")));
+
+    record FirstUse(int line, String kind) {
+    }
+
+    record ColumnId(String feature, int outline, String column) {
+    }
+
     enum Kw { FEATURE, BACKGROUND, RULE, SCENARIO, EXAMPLES }
 
     // ---------------------------------------------------------------- model
@@ -114,9 +128,13 @@ final class GherkinModel {
      *  the glue object, an ambiguous step) | error (a failure outside every step) - or inconsistent (attempts with
      *  different verdicts, see combine); type = the exception class the runner reported, or ""; line = the line of
      *  the generated feature with the failing step, or -1. */
-    record Outcome(String kind, String type, int line) {
+    record Outcome(String kind, String type, int line, boolean thrownInGlue) {
         Outcome(String kind, String type) {
-            this(kind, type, -1);
+            this(kind, type, -1, false);
+        }
+
+        Outcome(String kind, String type, int line) {
+            this(kind, type, line, false);
         }
     }
 
@@ -151,4 +169,5 @@ final class GherkinModel {
     }
 
     static final Pattern ALLOW_LINE_SUFFIX = Pattern.compile("^(.+):(\\d+)$");
+    static final Pattern ALLOW_RULE = Pattern.compile("[A-Z]\\d+");
 }
