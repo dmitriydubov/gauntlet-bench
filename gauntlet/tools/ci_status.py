@@ -27,22 +27,9 @@ PASS_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 FAIL_CONCLUSIONS = frozenset({"failure", "timed_out", "cancelled", "action_required", "stale"})
 PENDING_STATUSES = frozenset({"queued", "in_progress", "waiting", "pending", "requested"})
 
-# Matches GitHub Actions infrastructure/billing messages that prevent jobs from starting,
-# without matching ordinary test failures that mention domain words like "billing" or "payment".
-NOT_STARTED_ANNOTATION_RE = re.compile(
-    r"(?:"
-    r"job was not started because|"
-    r"recent account payments have failed|"
-    r"spending limit (?:needs to be increased|has been reached|exceeded|for actions)|"
-    r"check the ['\"]?billing\s*&\s*plans['\"]? section|"
-    r"actions(?:\s+and\s+packages)?\s+(?:spending\s+limit|minutes\s+(?:limit|quota)|billing)|"
-    r"monthly\s+(?:included\s+)?(?:actions\s+)?minutes\s+(?:limit|have\s+been\s+(?:used|exhausted|exceeded))|"
-    r"account(?:'s)?\s+(?:actions\s+)?(?:spending\s+limit|minutes\s+limit|billing\s+(?:is\s+)?locked|payments\s+have\s+failed)|"
-    r"unable to start.*(?:spending limit|billing|account payments|minutes limit)|"
-    r"restricts\s+`?pull_request_target`?\s+on\s+public\s+repositories"
-    r")",
-    re.I,
-)
+# Matches GitHub Actions infrastructure messages that prevent a job from starting (zero steps executed),
+# without matching test failures such as "AssertionError: expected approved, got spending limit exceeded".
+NOT_STARTED_ANNOTATION_RE = re.compile(r"\bthe job was not started because\b", re.I)
 
 KIT_STARTUP_HINT = (
     "startup_failure - GitHub restricts pull_request_target on public repositories by default; "
@@ -72,14 +59,16 @@ def parse_json_stream(text):
 
 
 def run_gh(args):
-    """Runs `gh` with the given arguments and returns stdout text, raising ApiError on failure."""
+    """Runs `gh` with the given arguments and returns UTF-8 stdout text, raising ApiError on failure."""
     if shutil.which("gh") is None:
         raise ApiError("gh CLI not found on PATH")
-    proc = subprocess.run(["gh"] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.run(["gh"] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    stdout = proc.stdout.decode("utf-8", "replace")
+    stderr = proc.stderr.decode("utf-8", "replace")
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()
+        detail = (stderr or stdout).strip()
         raise ApiError(f"gh {' '.join(args)} failed (exit {proc.returncode}): {detail}")
-    return proc.stdout
+    return stdout
 
 
 def gh_api_json(endpoint, paginate=False):
@@ -133,25 +122,64 @@ def latest_by_key(items, key_fn):
     return [pair[1] for pair in best.values()]
 
 
+def check_group_key(check):
+    """Groups reruns of the same logical check by (app, check_suite, name)."""
+    app = check.get("app") if isinstance(check.get("app"), dict) else {}
+    app_key = app.get("slug") or app.get("id") or ""
+    suite = check.get("check_suite") if isinstance(check.get("check_suite"), dict) else {}
+    suite_id = suite.get("id")
+    name = check.get("name") or str(check.get("id") or "")
+    return (str(app_key), suite_id, name)
+
+
 def is_kit_workflow(run):
-    """True when a workflow run belongs to the kit's pull_request_target workflow."""
-    path = (run.get("path") or "").strip()
-    name = (run.get("name") or "").strip()
-    event = (run.get("event") or "").strip()
-    return path.endswith("gauntlet-kit.yml") or name == "gauntlet kit" or event == "pull_request_target"
+    """True only when a workflow run's path is .github/workflows/gauntlet-kit.yml."""
+    return (run.get("path") or "").strip() == ".github/workflows/gauntlet-kit.yml"
 
 
-def not_started_reason(annotations, output):
-    """Returns the verbatim billing/limit/policy message if one prevented the job from starting, else None."""
+def is_actions_check(check):
+    """True when check is from GitHub Actions (or app metadata is absent in minimal synthetic input)."""
+    app = check.get("app")
+    if not isinstance(app, dict):
+        return True
+    slug = (app.get("slug") or "").strip()
+    return slug in ("", "github-actions")
+
+
+def has_no_executed_steps(check, jobs_by_id):
+    """True when Actions job metadata confirms 0 executed steps (or when job data was not passed to classify_entries)."""
+    cid = check.get("id")
+    if jobs_by_id is not None and cid in jobs_by_id:
+        job = jobs_by_id[cid]
+        if not isinstance(job, dict):
+            return False
+        steps = job.get("steps")
+        return isinstance(steps, list) and len(steps) == 0
+    if "steps" in check:
+        steps = check.get("steps")
+        return isinstance(steps, list) and len(steps) == 0
+    return True
+
+
+def infra_not_started_message(annotations, output):
+    """Returns verbatim Actions infrastructure 'The job was not started because ...' message, else None."""
     for ann in annotations or ():
+        path = (ann.get("path") or "").strip()
         msg = (ann.get("message") or "").strip()
-        if msg and NOT_STARTED_ANNOTATION_RE.search(msg):
+        if path in ("", ".github") and msg and NOT_STARTED_ANNOTATION_RE.search(msg):
             return msg
     for field in ("summary", "title"):
         text = ((output or {}).get(field) or "").strip()
         if text and NOT_STARTED_ANNOTATION_RE.search(text):
             return text
     return None
+
+
+def not_started_reason(check, annotations, output, jobs_by_id=None):
+    """Returns verbatim Actions infrastructure not-started message only for zero-step GitHub Actions jobs."""
+    if not is_actions_check(check) or not has_no_executed_steps(check, jobs_by_id):
+        return None
+    return infra_not_started_message(annotations, output)
 
 
 def first_failure_detail(annotations, output):
@@ -167,10 +195,10 @@ def first_failure_detail(annotations, output):
     return ""
 
 
-def classify_entries(check_runs, workflow_runs, annotations_by_id):
-    """Classifies latest check runs and startup_failure/pending workflow runs into entries and aggregate verdict."""
+def classify_entries(check_runs, workflow_runs, annotations_by_id, jobs_by_id=None):
+    """Classifies latest check runs and workflow runs into entries and aggregate verdict."""
     entries = []
-    latest_checks = latest_by_key(check_runs, lambda c: c.get("name") or str(c.get("id") or ""))
+    latest_checks = latest_by_key(check_runs, check_group_key)
     suite_ids_with_checks = {
         (c.get("check_suite") or {}).get("id")
         for c in latest_checks
@@ -185,12 +213,12 @@ def classify_entries(check_runs, workflow_runs, annotations_by_id):
         if status != "completed":
             entries.append({"name": name, "state": "pending", "detail": status or "pending"})
         elif conclusion == "startup_failure":
-            reason = not_started_reason(anns, output) or "startup_failure"
+            reason = not_started_reason(check, anns, output, jobs_by_id) or "startup_failure"
             entries.append({"name": name, "state": "not-started", "detail": reason})
         elif conclusion in PASS_CONCLUSIONS:
             entries.append({"name": name, "state": "passed", "detail": conclusion})
         else:
-            reason = not_started_reason(anns, output)
+            reason = not_started_reason(check, anns, output, jobs_by_id)
             if reason is not None:
                 entries.append({"name": name, "state": "not-started", "detail": reason})
             else:
@@ -210,9 +238,9 @@ def classify_entries(check_runs, workflow_runs, annotations_by_id):
             if not any(e["name"] == name and e["state"] == "not-started" for e in entries):
                 detail = KIT_STARTUP_HINT if is_kit_workflow(run) else "startup_failure"
                 entries.append({"name": name, "state": "not-started", "detail": detail})
-        elif status in PENDING_STATUSES and (suite_id is None or suite_id not in suite_ids_with_checks):
-            entries.append({"name": name, "state": "pending", "detail": status})
-        elif status == "completed" and conclusion in FAIL_CONCLUSIONS and (suite_id is None or suite_id not in suite_ids_with_checks) and not latest_checks:
+        elif status != "completed":
+            entries.append({"name": name, "state": "pending", "detail": status or "pending"})
+        elif conclusion in FAIL_CONCLUSIONS and (suite_id is None or suite_id not in suite_ids_with_checks):
             entries.append({"name": name, "state": "failed", "detail": conclusion})
 
     states = {e["state"] for e in entries}
@@ -230,7 +258,7 @@ def classify_entries(check_runs, workflow_runs, annotations_by_id):
 
 
 def fetch_pr_ci(repo, pr_number):
-    """Fetches PR head SHA, check runs, annotations for non-passing checks, and workflow runs."""
+    """Fetches PR head SHA, check runs, annotations for non-passing checks, job step info, and workflow runs."""
     pr_doc = gh_api_json(f"repos/{repo}/pulls/{pr_number}")[0]
     head_sha = ((pr_doc.get("head") or {}).get("sha") or "").strip()
     if not head_sha:
@@ -239,17 +267,25 @@ def fetch_pr_ci(repo, pr_number):
     check_runs = collect_paged_list(check_docs, "check_runs")
     run_docs = gh_api_json(f"repos/{repo}/actions/runs?head_sha={head_sha}", paginate=True)
     workflow_runs = collect_paged_list(run_docs, "workflow_runs")
-    latest_checks = latest_by_key(check_runs, lambda c: c.get("name") or str(c.get("id") or ""))
+    latest_checks = latest_by_key(check_runs, check_group_key)
     annotations_by_id = {}
+    jobs_by_id = {}
     for check in latest_checks:
         cid = check.get("id")
         status = (check.get("status") or "").lower()
         conclusion = (check.get("conclusion") or "").lower()
-        count = ((check.get("output") or {}).get("annotations_count") or 0)
-        if cid is not None and status == "completed" and conclusion not in PASS_CONCLUSIONS and count > 0:
-            ann_docs = gh_api_json(f"repos/{repo}/check-runs/{cid}/annotations", paginate=True)
-            annotations_by_id[cid] = collect_paged_list(ann_docs, "annotations")
-    return head_sha, check_runs, workflow_runs, annotations_by_id
+        output = check.get("output") or {}
+        count = output.get("annotations_count") or 0
+        if cid is not None and status == "completed" and conclusion not in PASS_CONCLUSIONS:
+            if count > 0:
+                ann_docs = gh_api_json(f"repos/{repo}/check-runs/{cid}/annotations", paginate=True)
+                annotations_by_id[cid] = collect_paged_list(ann_docs, "annotations")
+            if is_actions_check(check) and infra_not_started_message(annotations_by_id.get(cid, []), output):
+                try:
+                    jobs_by_id[cid] = gh_api_json(f"repos/{repo}/actions/jobs/{cid}")[0]
+                except ApiError:
+                    jobs_by_id[cid] = None
+    return head_sha, check_runs, workflow_runs, annotations_by_id, jobs_by_id
 
 
 def main(argv=None):
@@ -262,11 +298,11 @@ def main(argv=None):
         return 2
     try:
         repo = resolve_repo(args.repo)
-        head_sha, check_runs, workflow_runs, annotations_by_id = fetch_pr_ci(repo, args.pr)
+        head_sha, check_runs, workflow_runs, annotations_by_id, jobs_by_id = fetch_pr_ci(repo, args.pr)
     except ApiError as exc:
         sys.stderr.write(f"ci_status: {exc}\n")
         return 2
-    entries, verdict = classify_entries(check_runs, workflow_runs, annotations_by_id)
+    entries, verdict = classify_entries(check_runs, workflow_runs, annotations_by_id, jobs_by_id)
     print(f"PR #{args.pr} ({repo} @ {head_sha[:12]}):")
     if not entries:
         print("  (no checks or workflow runs reported yet)")

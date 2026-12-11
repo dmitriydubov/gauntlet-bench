@@ -43,7 +43,8 @@
    `python3 -B "$(git rev-parse --show-toplevel)/gauntlet/hooks/stop_gate.py" --run-logged mutationGate --timeout 3300`.
    После открытия PR дождись CI (`gh pr checks --watch`) и проверь `python3 gauntlet/tools/ci_status.py --pr <n>`:
    `failed` — чини в ветке (`gauntletFast`, `mutationGate`, push); `not-started` — локальный
-   `stop_gate.py --run-logged gauntlet`, его строки и `ci_status.py` в «Гейты» PR и завершай (`REFERENCE.md`).
+   `stop_gate.py --run-logged gauntlet --timeout 0` (в монорепо — с `--module <каталог>` для каждой изменённой сборки),
+   итоги и `ci_status.py` в «Гейты» PR (`REFERENCE.md`).
 5. **PR:** `gh pr create` по `gauntlet/templates/pr-body.md`, со строкой метрики
    `python3 gauntlet/tools/risk_map.py --metric --first <sha>` (в монорепозитории — с `--module <модуль>`). Не мержи и
    не проси мержить.
