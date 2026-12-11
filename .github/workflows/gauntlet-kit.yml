@@ -27,8 +27,10 @@ permissions:
   contents: read
   checks: write                         # the verdict as a check run on the pull request's head commit
 
+# Ignored PR title/body edits (edited without a base branch change) take a run-unique group so cancel-in-progress
+# never cancels an in-flight opened/synchronize/reopened/base-change check before jobs.kit's if skips them.
 concurrency:
-  group: gauntlet-kit-${{ github.event.pull_request.number }}
+  group: gauntlet-kit-${{ (github.event.action == 'edited' && github.event.changes.base == null) && format('noop-{0}', github.run_id) || github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:

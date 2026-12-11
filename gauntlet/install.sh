@@ -723,15 +723,15 @@ def repo_visibility():
         r = subprocess.run(
             ["gh", "api", "repos/{owner}/{repo}"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=10,
+            timeout=10,
         )
     except (OSError, subprocess.SubprocessError):
         return "unknown"
     if r.returncode != 0:
         return "unknown"
     try:
-        data = json.loads(r.stdout)
-    except ValueError:
+        data = json.loads(r.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         return "unknown"
     if not isinstance(data, dict):
         return "unknown"

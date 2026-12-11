@@ -246,10 +246,13 @@
   API. В `not-started` попадают незапущенные задания с аннотацией о биллинге, лимите расходов или минутах Actions
   (текст аннотации приводится дословно) и прогоны с `startup_failure`. При смеси исходов старшинство такое: `failed` →
   `pending` → `not-started` → `passed`. В `daily` (Claude Code и `agy`) при `failed` исполнитель чинит причину в той же
-  ветке; при `not-started` — запускает полный `gauntlet` на голове PR локально
-  (`python3 -B "$(git rev-parse --show-toplevel)/gauntlet/hooks/stop_gate.py" --run-logged gauntlet`), вписывает строки
-  его вывода и строку `ci_status.py` в раздел «Гейты» описания PR и заканчивает работу. Хуки `Stop` не меняются и
-  продолжают держать `gauntletFast`.
+  ветке; при `not-started` — запускает полный `gauntlet` на голове PR локально с `--timeout 0` (без флага действует
+  ограничение времени `stop_gate.py` по умолчанию — 1500 с из CLI / 1700 с в `run_logged`): для корневой сборки
+  `python3 -B "$(git rev-parse --show-toplevel)/gauntlet/hooks/stop_gate.py" --run-logged gauntlet --timeout 0`;
+  в монорепозитории (`module=` из нескольких сборок) — отдельно с `--module <каталог>` для каждой изменённой сборки
+  (`python3 -B "$(git rev-parse --show-toplevel)/gauntlet/hooks/stop_gate.py" --run-logged gauntlet --module <каталог> --timeout 0`),
+  проверяя код выхода и итог каждого прогона. Строки вывода каждого локального прогона и строку `ci_status.py` вписывает
+  в раздел «Гейты» описания PR и заканчивает работу. Хуки `Stop` не меняются и продолжают держать `gauntletFast`.
 - **`startup_failure` на `gauntlet kit` в публичном репозитории**: с 2026-12-02 GitHub по умолчанию блокирует запуск
   workflow по `pull_request_target` в публичных репозиториях без собственной политики Actions (приватные и внутренние
   репозитории не затронуты), поэтому `gauntlet kit unchanged` не появляется на PR, а `ci_status.py` печатает
