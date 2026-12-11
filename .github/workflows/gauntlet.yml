@@ -119,7 +119,6 @@ jobs:
       - name: Resolve the guarded builds and their Java versions
         id: plan
         env:
-          GAUNTLET_BASE_REF: ${{ steps.base.outputs.ref }}
           GAUNTLET_EVENT_NAME: ${{ github.event_name }}
           GAUNTLET_EVENT_SCHEDULE: ${{ github.event.schedule }}
           GAUNTLET_INPUT_SCOPE: ${{ inputs.scope }}
@@ -138,10 +137,10 @@ jobs:
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # Java Properties logical-line parser, JDK/module plan, effective scope (matching gauntlet.gradle) and
-          # fail-closed doc-only PR filter (empty matrix ONLY when every changed path is a plain document).
+          # Java Properties logical-line parser, full guarded-builds matrix (every PR runs all guarded builds,
+          # fail-closed), and effective scope resolution for build_timeout (120 for changed, 360 for all/indeterminate).
           python3 -I - <<'PY'
-          import fnmatch, json, os, posixpath, re, shlex, subprocess, sys
+          import json, os, posixpath, re, shlex, sys
 
           def parse_java_props(path):
               if not os.path.isfile(path):
@@ -311,7 +310,9 @@ jobs:
               env_scope = os.environ.get("ORG_GRADLE_PROJECT_gauntlet.scope", "").strip()
               if env_scope and env_scope != "changed":
                   return "all"
-              for var in ("GRADLE_OPTS", "JAVA_OPTS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"):
+              scope_opt_vars = ("GRADLE_OPTS", "JAVA_OPTS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
+                                "GAUNTLET_GRADLE_ARGS", "ORG_GRADLE_ARGS")
+              for var in scope_opt_vars:
                   raw_opts = os.environ.get(var, "")
                   if not raw_opts:
                       continue
@@ -319,11 +320,33 @@ jobs:
                       tokens = shlex.split(raw_opts)
                   except ValueError:
                       return "all"
-                  for tok in tokens:
-                      if tok.startswith("-Dorg.gradle.project.gauntlet.scope="):
-                          val = tok.split("=", 1)[1].strip()
-                          if val and val != "changed":
-                              return "all"
+                  i = 0
+                  while i < len(tokens):
+                      tok = tokens[i]
+                      val = None
+                      if tok == "-Dorg.gradle.project.gauntlet.scope" or tok.startswith("-Dorg.gradle.project.gauntlet.scope="):
+                          val = tok.split("=", 1)[1].strip() if "=" in tok else ""
+                      elif tok == "-Pgauntlet.scope" or tok.startswith("-Pgauntlet.scope="):
+                          val = tok.split("=", 1)[1].strip() if "=" in tok else ""
+                      elif tok.startswith("--project-prop=gauntlet.scope"):
+                          rest = tok[len("--project-prop="):]
+                          val = rest.split("=", 1)[1].strip() if "=" in rest else ""
+                      elif tok.startswith("--system-prop=org.gradle.project.gauntlet.scope"):
+                          rest = tok[len("--system-prop="):]
+                          val = rest.split("=", 1)[1].strip() if "=" in rest else ""
+                      elif tok in ("-P", "--project-prop") and i + 1 < len(tokens):
+                          nxt = tokens[i + 1]
+                          if nxt == "gauntlet.scope" or nxt.startswith("gauntlet.scope="):
+                              val = nxt.split("=", 1)[1].strip() if "=" in nxt else ""
+                              i += 1
+                      elif tok in ("-D", "--system-prop") and i + 1 < len(tokens):
+                          nxt = tokens[i + 1]
+                          if nxt == "org.gradle.project.gauntlet.scope" or nxt.startswith("org.gradle.project.gauntlet.scope="):
+                              val = nxt.split("=", 1)[1].strip() if "=" in nxt else ""
+                              i += 1
+                      if val is not None and val != "changed":
+                          return "all"
+                      i += 1
               user_home = os.environ.get("GRADLE_USER_HOME") or os.path.expanduser("~/.gradle")
               prop_files = [os.path.join(user_home, "gradle.properties"), "gradle.properties"]
               for d in dirs:
@@ -331,14 +354,19 @@ jobs:
                   if nd == ".." or nd.startswith("../"):
                       return "all"
                   if nd != ".":
-                      prop_files.append(os.path.join(nd, "gradle.properties"))
+                      parts = nd.split("/")
+                      for k in range(1, len(parts) + 1):
+                          cand = os.path.join(*parts[:k], "gradle.properties")
+                          if cand not in prop_files:
+                              prop_files.append(cand)
               for gp_path in prop_files:
                   gp = parse_java_props(gp_path)
                   if gp is None:
                       return "all"
-                  gs = gp.get("gauntlet.scope", "").strip()
-                  if gs and gs != "changed":
-                      return "all"
+                  for key in ("gauntlet.scope", "systemProp.org.gradle.project.gauntlet.scope"):
+                      gs = gp.get(key, "").strip()
+                      if gs and gs != "changed":
+                          return "all"
               for d in dirs:
                   bp = build_props(d)
                   if bp is None:
@@ -348,95 +376,12 @@ jobs:
                       return "all"
               return "changed"
 
-          AGENT_DIRS = {"gauntlet", ".github", ".claude", ".codex", ".gemini", ".agents", ".grok", ".kimi-code", ".qwen"}
-          AGENT_FILES = {"claude.md", "agents.md", "agents.override.md", "gemini.md", "qwen.md",
-                         "codeowners", ".mcp.json", ".qwenignore", ".agentignore", ".aiignore"}
-
-          def matches_prefix(path, prefix):
-              return path == prefix or path.startswith(prefix + "/")
-
-          def matches_glob(path, rel, pattern):
-              pats = [pattern, pattern[3:]] if pattern.startswith("**/") else [pattern]
-              return any(fnmatch.fnmatch(path, pt) or (rel is not None and fnmatch.fnmatch(rel, pt)) for pt in pats)
-
-          def pr_is_docs_only():
-              base_ref = os.environ.get("GAUNTLET_BASE_REF", "")
-              if not base_ref:
-                  return False
-              mb = subprocess.run(["git", "merge-base", "HEAD", base_ref], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-              if mb.returncode != 0 or not mb.stdout.strip():
-                  return False
-              df = subprocess.run(["git", "diff", "-z", "--no-renames", "--name-only", mb.stdout.strip(), "HEAD"],
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-              if df.returncode != 0:
-                  return False
-              changed = [posixpath.normpath(p.decode("utf-8", "replace")) for p in df.stdout.split(b"\0") if p]
-              per_build = []
-              for d in dirs:
-                  nd = norm_mod(d)
-                  if nd == ".." or nd.startswith("../"):
-                      return False
-                  bp = build_props(d)
-                  if bp is None:
-                      return False
-                  base = "" if nd == "." else nd
-                  inputs, globs = [], []
-                  for key in ("test.inputs", "acceptance.inputs"):
-                      for raw in bp.get(key, "").split(","):
-                          item = raw.strip()
-                          if not item:
-                              continue
-                          if item.startswith("/"):
-                              return False
-                          norm = posixpath.normpath(posixpath.join(base, item)).strip("/")
-                          if not norm or norm == ".." or norm.startswith("../"):
-                              return False
-                          inputs.append(norm)
-                  raw_fdir = bp.get("acceptance.features", "") or "src/acceptanceTest/resources/features"
-                  if raw_fdir.startswith("/"):
-                      return False
-                  fdir = posixpath.normpath(posixpath.join(base, raw_fdir)).strip("/")
-                  if not fdir or fdir in (".", base) or fdir == ".." or fdir.startswith("../"):
-                      return False
-                  inputs.append(fdir)
-                  raw_wpath = bp.get("risk.waivers", "") or "risk-waivers.txt"
-                  if raw_wpath.startswith("/"):
-                      return False
-                  wpath = posixpath.normpath(posixpath.join(base, raw_wpath)).strip("/")
-                  if not wpath or wpath == ".." or wpath.startswith("../"):
-                      return False
-                  inputs.append(wpath)
-                  for g in bp.get("shared.files", "").split(","):
-                      if g.strip():
-                          globs.append(g.strip())
-                  per_build.append((nd, inputs, globs))
-              for p in changed:
-                  if not p or p == "." or p.startswith(("/", "../")):
-                      return False
-                  parts = p.split("/")
-                  parts_l = [s.lower() for s in parts]
-                  if any(s in AGENT_DIRS for s in parts_l) or parts_l[-1] in AGENT_FILES:
-                      return False
-                  if any(s in ("src", "gradle", "buildSrc") for s in parts):
-                      return False
-                  if not (parts_l[-1].endswith(".md") or any(s in ("docs", "project_files") for s in parts_l[:-1])):
-                      return False
-                  for nd, inputs, globs in per_build:
-                      if any(matches_prefix(p, inp) for inp in inputs):
-                          return False
-                      rel = p if nd == "." else (p[len(nd) + 1:] if p.startswith(nd + "/") else None)
-                      if any(matches_glob(p, rel, g) for g in globs):
-                          return False
-              return True
-
           event = os.environ.get("GAUNTLET_EVENT_NAME", "")
           sched = os.environ.get("GAUNTLET_EVENT_SCHEDULE", "")
           in_parity = os.environ.get("GAUNTLET_INPUT_PARITY", "")
           eff_scope = resolve_effective_scope()
           build_timeout = "360" if eff_scope == "all" else "120"
           run_builds, skip_reason = "true", ""
-          if event == "pull_request" and eff_scope == "changed" and pr_is_docs_only():
-              include, run_builds, skip_reason = [], "false", "no-guarded-build-changed"
           run_parity = "true" if (run_builds == "true" and (
               (event == "schedule" and sched == "17 1 * * 0")
               or (event == "workflow_dispatch" and in_parity == "true" and eff_scope == "all")
@@ -658,8 +603,8 @@ jobs:
             **/build/gherkin-mutation/results
           if-no-files-found: ignore
 
-  # Required branch-protection status check (`gauntlet`): runs on pull requests even when `plan` returns an empty matrix
-  # (`no guarded build changed`) or when a `build` matrix leg fails/is cancelled; skipped only on unchanged `schedule` runs.
+  # Required branch-protection status check (`gauntlet`): runs on every pull request and non-skipped scheduled/manual
+  # run (even if `plan` or a `build` matrix leg fails/is cancelled); skipped only on unchanged `schedule` runs.
   gauntlet:
     name: gauntlet
     needs: [plan, build]
@@ -671,12 +616,7 @@ jobs:
         env:
           PLAN_RESULT: ${{ needs.plan.result }}
           BUILD_RESULT: ${{ needs.build.result }}
-          SKIP_REASON: ${{ needs.plan.outputs.skip_reason }}
         run: |
-          if [ "$PLAN_RESULT" = "success" ] && [ "${SKIP_REASON:-}" = "no-guarded-build-changed" ] && [ "$BUILD_RESULT" = "skipped" ]; then
-            echo "no guarded build changed"
-            exit 0
-          fi
           if [ "$PLAN_RESULT" != "success" ] || [ "$BUILD_RESULT" != "success" ]; then
             echo "::error::gauntlet failed (plan=$PLAN_RESULT, build=$BUILD_RESULT)"
             exit 1
