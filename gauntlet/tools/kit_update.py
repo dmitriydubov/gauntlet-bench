@@ -23,16 +23,18 @@ new bundle:
   renamed are renamed in the text of the base and of the project, so a line that differs only in that name merges;
 - a conflict is staged with git's conflict markers and listed: resolve the markers in the stage directory;
 - project files are never written: gauntlet/config/<module>/** and an existing gauntlet/RULES.md. A section of the
-  new rules template the project's rules file lacks (5.0 has no «Классы риска») is named by --stage with the lines
-  of the template to copy by hand: the section and the items of other sections that name it.
+  new rules template the project's rules file lacks (5.0 has no «Классы риска») or whose template lines changed from
+  the installed revision is named by --stage with the lines of the new template to copy by hand.
 --apply refuses while a marker is left or a project file changed since --stage, and otherwise moves the stage into the
 project. Files of the old bundle that the new one no longer has are listed for the owner, not deleted.
 Needs Python 3 and git (git merge-file).
 """
 import argparse
+import difflib
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -146,15 +148,84 @@ def lines_of(first, last):
     return f"line {first}" if first == last else f"lines {first}-{last}"
 
 
-def rules_notes(project, new):
+def parse_sections(text):
+    """Returns (lines, [(name, start, end, body_start, body_lines)]) for each ## section (1-based)."""
+    lines = text.splitlines()
+    heads = [(n, heading(line)) for n, line in enumerate(lines, 1) if heading(line)]
+    sections = []
+    for k, (start, name) in enumerate(heads):
+        end = heads[k + 1][0] - 1 if k + 1 < len(heads) else len(lines)
+        while end > start and not lines[end - 1].strip():
+            end -= 1
+        sections.append((name, start, end, start + 1, lines[start:end]))
+    return lines, sections
+
+
+def _norm_block(lines):
+    return " ".join(" ".join(lines).split())
+
+
+def changed_sections(ours, old_template, new_template, skip_refs=None):
+    """Sections present in ours, old_template and new_template whose template lines changed between old and new and
+    whose updated items are not yet in ours: [(name, [(first, last, snippet), ...])]."""
+    _, ours_secs = parse_sections(ours)
+    old_lines, old_secs = parse_sections(old_template)
+    new_lines, new_secs = parse_sections(new_template)
+    ours_by_name = {name: body for name, _, _, _, body in ours_secs}
+    old_by_name = {name: (body_start, body) for name, _, _, body_start, body in old_secs}
+    skip_refs = skip_refs or set()
+    found = []
+    for name, _, _, body_start, new_body in new_secs:
+        if name not in ours_by_name or name not in old_by_name:
+            continue
+        old_body_start, old_body = old_by_name[name]
+        if old_body == new_body:
+            continue
+        ours_norm = _norm_block(ours_by_name[name])
+        sm = difflib.SequenceMatcher(None, old_body, new_body)
+        items, seen = [], set()
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag in ("replace", "insert"):
+                for j in range(j1, j2):
+                    n = body_start + j
+                    if not new_lines[n - 1].strip():
+                        continue
+                    first, last = item_of(new_lines, n)
+                    if (first, last) in seen or (name, first, last) in skip_refs:
+                        continue
+                    seen.add((first, last))
+                    snippet = _norm_block(new_lines[first - 1:last])
+                    if snippet and snippet not in ours_norm:
+                        items.append((first, last, snippet))
+            elif tag == "delete":
+                for i in range(i1, i2):
+                    n = old_body_start + i
+                    if not old_lines[n - 1].strip():
+                        continue
+                    first, last = item_of(old_lines, n)
+                    if ("del", first, last) in seen:
+                        continue
+                    seen.add(("del", first, last))
+                    snippet = _norm_block(old_lines[first - 1:last])
+                    if snippet and snippet in ours_norm:
+                        items.append((None, None, f"(removed from template) {snippet}"))
+        if items:
+            found.append((name, items))
+    return found
+
+
+def rules_notes(project, new, old=None):
     """What to copy by hand from the rules template of the new revision into the project's rules file, which the
-    update never writes: one block per section the project's file lacks."""
+    update never writes: one block per section the project's file lacks, plus one block per section whose template
+    content changed between old and new and is not yet in the project's file."""
     ours, template = read(project, RULES), read(new, RULES)
     if ours is None or template is None:
         return []
+    ours_text = ours.decode("utf-8", "replace")
+    new_text = template.decode("utf-8", "replace")
     notes = []
-    for name, first, last, refs in missing_sections(ours.decode("utf-8", "replace"),
-                                                    template.decode("utf-8", "replace")):
+    ref_spans = set()
+    for name, first, last, refs in missing_sections(ours_text, new_text):
         notes.append(f"{RULES} has no section «{name}» of the new revision. kit_update.py does not write the "
                      f"project's rules: copy from the template of the new revision, {os.path.join(new, RULES)}, "
                      f"keeping the project's own rules:")
@@ -162,6 +233,20 @@ def rules_notes(project, new):
         for a, b, section in refs:
             where = f" of the section «{section}»" if section else ""
             notes.append(f"  {lines_of(a, b)}{where}, which name it")
+            if section:
+                ref_spans.add((section, a, b))
+    old_template = read(old, RULES) if old is not None else None
+    if old_template is not None:
+        old_text = old_template.decode("utf-8", "replace")
+        for name, items in changed_sections(ours_text, old_text, new_text, skip_refs=ref_spans):
+            notes.append(f"{RULES}: section «{name}» changed in the new revision's template. kit_update.py does not "
+                         f"write the project's rules: review and copy from {os.path.join(new, RULES)}, "
+                         f"keeping the project's own rules:")
+            for first, last, snippet in items:
+                if first is None:
+                    notes.append(f"  {snippet}")
+                else:
+                    notes.append(f"  {lines_of(first, last)}: {snippet}")
     return notes
 
 
@@ -322,7 +407,7 @@ def stage(args):
         for line in refused:
             print("  " + line, file=sys.stderr)
         return 1
-    notes = rules_notes(project, new)
+    notes = rules_notes(project, new, old)
     renamed_from = set(RENAMED.values())
     plan["gone"] = [rel for rel in files(old) if rel.startswith("gauntlet/") and not os.path.exists(os.path.join(new, rel))
                     and os.path.lexists(os.path.join(project, rel))]
@@ -398,24 +483,110 @@ def apply(args):
     return 0
 
 
-def project_modules(project):
-    """Guarded build directories from gauntlet/config/gauntlet.properties (['.'] when module= is empty)."""
-    props = os.path.join(project, "gauntlet", "config", "gauntlet.properties")
-    if not os.path.isfile(props):
-        return ["."]
-    raw_value = ""
+def parse_java_props(path):
+    """Parses a Java Properties file (logical lines with trailing `\\` continuations and escapes); None on error."""
+    if not os.path.isfile(path):
+        return {}
     try:
-        with open(props, encoding="utf-8") as f:
-            for line in f:
-                s = line.strip()
-                if not s or s[0] in "#!":
-                    continue
-                m = re.match(r"^module(?:\s*[=:]\s*|\s+|$)(.*)$", s)
-                if m:
-                    raw_value = m.group(1).strip()
+        raw_text = open(path, "rb").read().decode("utf-8")
     except (OSError, UnicodeDecodeError):
+        return None
+    phys = raw_text.splitlines()
+    logical, i, n = [], 0, len(phys)
+    while i < n:
+        line = phys[i].lstrip(" \t\f")
+        i += 1
+        if not line or line[0] in "#!":
+            continue
+        while True:
+            bs = 0
+            for ch in reversed(line):
+                if ch == "\\":
+                    bs += 1
+                else:
+                    break
+            if bs % 2 == 1:
+                line = line[:-1]
+                if i < n:
+                    line += phys[i].lstrip(" \t\f")
+                    i += 1
+                else:
+                    break
+            else:
+                break
+        logical.append(line)
+
+    def unescape(s):
+        out, k, m = [], 0, len(s)
+        while k < m:
+            ch = s[k]
+            if ch != "\\":
+                out.append(ch)
+                k += 1
+                continue
+            k += 1
+            if k >= m:
+                break
+            esc = s[k]
+            k += 1
+            if esc == "t":
+                out.append("\t")
+            elif esc == "n":
+                out.append("\n")
+            elif esc == "r":
+                out.append("\r")
+            elif esc == "f":
+                out.append("\f")
+            elif esc == "u":
+                hex4 = s[k:k + 4]
+                if len(hex4) < 4 or not re.fullmatch(r"[0-9A-Fa-f]{4}", hex4):
+                    raise ValueError("bad unicode escape")
+                out.append(chr(int(hex4, 16)))
+                k += 4
+            else:
+                out.append(esc)
+        return "".join(out)
+
+    res = {}
+    try:
+        for line in logical:
+            k, m = 0, len(line)
+            while k < m:
+                if line[k] == "\\":
+                    k += 2
+                elif line[k] in " \t\f=:":
+                    break
+                else:
+                    k += 1
+            key = unescape(line[:k])
+            while k < m and line[k] in " \t\f":
+                k += 1
+            if k < m and line[k] in "=:":
+                k += 1
+                while k < m and line[k] in " \t\f":
+                    k += 1
+            res[key] = unescape(line[k:]).strip()
+    except ValueError:
+        return None
+    return res
+
+
+def project_modules(project):
+    """Guarded build directories from gauntlet/config/gauntlet.properties (normalized; ['.'] when module= is empty)."""
+    props = os.path.join(project, "gauntlet", "config", "gauntlet.properties")
+    parsed = parse_java_props(props)
+    if not parsed:
         return ["."]
-    dirs = [item.strip().strip("/") for item in raw_value.split(",") if item.strip().strip("/")]
+    raw_value = parsed.get("module", "")
+    dirs = []
+    for item in raw_value.split(","):
+        cleaned = item.strip().strip("/")
+        if not cleaned:
+            continue
+        norm = posixpath.normpath(cleaned)
+        norm = "." if norm in ("", ".") else norm
+        if norm not in dirs:
+            dirs.append(norm)
     return dirs or ["."]
 
 
@@ -459,15 +630,15 @@ def repo_visibility(project):
         r = subprocess.run(
             ["gh", "api", "repos/{owner}/{repo}"],
             cwd=project, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=10,
+            timeout=10,
         )
     except (OSError, subprocess.SubprocessError):
         return "unknown"
     if r.returncode != 0:
         return "unknown"
     try:
-        data = json.loads(r.stdout)
-    except ValueError:
+        data = json.loads(r.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         return "unknown"
     if not isinstance(data, dict):
         return "unknown"
