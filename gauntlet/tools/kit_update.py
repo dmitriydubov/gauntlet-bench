@@ -698,6 +698,9 @@ def record_known(project, known):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--stage", help="directory to stage the update in (new or empty, outside the project)")
     ap.add_argument("--apply", help="a stage directory to move into the project")

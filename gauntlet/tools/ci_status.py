@@ -111,15 +111,54 @@ def collect_paged_list(docs, key):
 
 
 def latest_by_key(items, key_fn):
-    """Keeps the item with the highest numeric id (or last occurrence) for each key."""
+    """Keeps the item with the highest numeric id / run_attempt (or last occurrence) for each key."""
     best = {}
     for idx, item in enumerate(items):
         key = key_fn(item)
         item_id = item.get("id")
-        rank = (int(item_id), idx) if isinstance(item_id, int) else (-1, idx)
+        attempt = item.get("run_attempt")
+        rank = (
+            int(item_id) if isinstance(item_id, int) else -1,
+            int(attempt) if isinstance(attempt, int) else 0,
+            idx,
+        )
         if key not in best or rank > best[key][0]:
             best[key] = (rank, item)
     return [pair[1] for pair in best.values()]
+
+
+def workflow_run_key(run):
+    """Groups completed workflow runs by (workflow identity, event); runs across events are never collapsed."""
+    wf = run.get("workflow_id") or run.get("path") or run.get("name") or str(run.get("id") or "")
+    event = (run.get("event") or "").strip().lower()
+    return (str(wf), event)
+
+
+def select_workflow_runs(workflow_runs):
+    """Keeps every active (non-completed) run and only the newest completed run per (workflow, event)."""
+    active = []
+    completed = []
+    for run in workflow_runs:
+        if (run.get("status") or "").lower() != "completed":
+            active.append(run)
+        else:
+            completed.append(run)
+    return active + latest_by_key(completed, workflow_run_key)
+
+
+def workflow_runs_snapshot(workflow_runs):
+    """Canonical comparable snapshot of workflow run states on a head commit."""
+    return sorted(
+        (
+            str(run.get("id") if run.get("id") is not None else ""),
+            str(run.get("run_attempt") if run.get("run_attempt") is not None else ""),
+            str(run.get("check_suite_id") if run.get("check_suite_id") is not None else ""),
+            (run.get("event") or "").strip().lower(),
+            (run.get("status") or "").strip().lower(),
+            (run.get("conclusion") or "").strip().lower(),
+        )
+        for run in workflow_runs
+    )
 
 
 def check_group_key(check):
@@ -195,19 +234,19 @@ def first_failure_detail(annotations, output):
     return ""
 
 
-def classify_entries(check_runs, workflow_runs, annotations_by_id, jobs_by_id=None):
+def classify_entries(check_runs, workflow_runs, annotations_by_id, jobs_by_id=None, state_changed=False):
     """Classifies latest check runs and workflow runs into entries and aggregate verdict."""
+    if state_changed:
+        return [{"name": "workflow runs", "state": "pending", "detail": "состояние изменилось во время чтения"}], "pending"
     entries = []
     latest_checks = latest_by_key(check_runs, check_group_key)
-    suite_ids_with_checks = {
-        (c.get("check_suite") or {}).get("id")
-        for c in latest_checks
-        if isinstance(c.get("check_suite"), dict) and c["check_suite"].get("id") is not None
-    }
+    suite_ids_failed = set()
+    suite_ids_not_started = set()
     for check in sorted(latest_checks, key=lambda c: (c.get("name") or "", c.get("id") or 0)):
         name = check.get("name") or "(unnamed check)"
         status = (check.get("status") or "").lower()
         conclusion = (check.get("conclusion") or "").lower()
+        suite_id = (check.get("check_suite") or {}).get("id") if isinstance(check.get("check_suite"), dict) else None
         anns = annotations_by_id.get(check.get("id"), [])
         output = check.get("output") or {}
         if status != "completed":
@@ -215,32 +254,40 @@ def classify_entries(check_runs, workflow_runs, annotations_by_id, jobs_by_id=No
         elif conclusion == "startup_failure":
             reason = not_started_reason(check, anns, output, jobs_by_id) or "startup_failure"
             entries.append({"name": name, "state": "not-started", "detail": reason})
+            if suite_id is not None:
+                suite_ids_not_started.add(suite_id)
         elif conclusion in PASS_CONCLUSIONS:
             entries.append({"name": name, "state": "passed", "detail": conclusion})
         else:
             reason = not_started_reason(check, anns, output, jobs_by_id)
             if reason is not None:
                 entries.append({"name": name, "state": "not-started", "detail": reason})
+                if suite_id is not None:
+                    suite_ids_not_started.add(suite_id)
             else:
                 detail = first_failure_detail(anns, output)
                 entries.append({"name": name, "state": "failed", "detail": f"{conclusion}: {detail}" if detail else (conclusion or "failed")})
+                if suite_id is not None:
+                    suite_ids_failed.add(suite_id)
 
-    latest_runs = latest_by_key(
-        workflow_runs,
-        lambda r: r.get("workflow_id") or r.get("path") or r.get("name") or str(r.get("id") or ""),
-    )
-    for run in sorted(latest_runs, key=lambda r: (r.get("name") or "", r.get("id") or 0)):
+    selected_runs = select_workflow_runs(workflow_runs)
+    for run in sorted(selected_runs, key=lambda r: (r.get("name") or "", r.get("event") or "", r.get("id") or 0)):
         name = run.get("name") or run.get("path") or "(unnamed workflow)"
         status = (run.get("status") or "").lower()
         conclusion = (run.get("conclusion") or "").lower()
         suite_id = run.get("check_suite_id")
-        if conclusion == "startup_failure":
-            if not any(e["name"] == name and e["state"] == "not-started" for e in entries):
+        if status != "completed":
+            entries.append({"name": name, "state": "pending", "detail": status or "pending"})
+        elif conclusion == "startup_failure":
+            covered = (suite_id in suite_ids_not_started) if suite_id is not None else any(
+                e["name"] == name and e["state"] == "not-started" for e in entries
+            )
+            if not covered:
                 detail = KIT_STARTUP_HINT if is_kit_workflow(run) else "startup_failure"
                 entries.append({"name": name, "state": "not-started", "detail": detail})
-        elif status != "completed":
-            entries.append({"name": name, "state": "pending", "detail": status or "pending"})
-        elif conclusion in FAIL_CONCLUSIONS and (suite_id is None or suite_id not in suite_ids_with_checks):
+        elif conclusion in FAIL_CONCLUSIONS and (
+            suite_id is None or (suite_id not in suite_ids_failed and suite_id not in suite_ids_not_started)
+        ):
             entries.append({"name": name, "state": "failed", "detail": conclusion})
 
     states = {e["state"] for e in entries}
@@ -258,15 +305,14 @@ def classify_entries(check_runs, workflow_runs, annotations_by_id, jobs_by_id=No
 
 
 def fetch_pr_ci(repo, pr_number):
-    """Fetches PR head SHA, check runs, annotations for non-passing checks, job step info, and workflow runs."""
+    """Fetches PR head SHA, workflow runs (before and after checks), check runs, annotations, and job step metadata."""
     pr_doc = gh_api_json(f"repos/{repo}/pulls/{pr_number}")[0]
     head_sha = ((pr_doc.get("head") or {}).get("sha") or "").strip()
     if not head_sha:
         raise ApiError(f"PR #{pr_number} in {repo} returned no head.sha")
+    runs_before = collect_paged_list(gh_api_json(f"repos/{repo}/actions/runs?head_sha={head_sha}", paginate=True), "workflow_runs")
     check_docs = gh_api_json(f"repos/{repo}/commits/{head_sha}/check-runs", paginate=True)
     check_runs = collect_paged_list(check_docs, "check_runs")
-    run_docs = gh_api_json(f"repos/{repo}/actions/runs?head_sha={head_sha}", paginate=True)
-    workflow_runs = collect_paged_list(run_docs, "workflow_runs")
     latest_checks = latest_by_key(check_runs, check_group_key)
     annotations_by_id = {}
     jobs_by_id = {}
@@ -281,14 +327,16 @@ def fetch_pr_ci(repo, pr_number):
                 ann_docs = gh_api_json(f"repos/{repo}/check-runs/{cid}/annotations", paginate=True)
                 annotations_by_id[cid] = collect_paged_list(ann_docs, "annotations")
             if is_actions_check(check) and infra_not_started_message(annotations_by_id.get(cid, []), output):
-                try:
-                    jobs_by_id[cid] = gh_api_json(f"repos/{repo}/actions/jobs/{cid}")[0]
-                except ApiError:
-                    jobs_by_id[cid] = None
-    return head_sha, check_runs, workflow_runs, annotations_by_id, jobs_by_id
+                jobs_by_id[cid] = gh_api_json(f"repos/{repo}/actions/jobs/{cid}")[0]
+    runs_after = collect_paged_list(gh_api_json(f"repos/{repo}/actions/runs?head_sha={head_sha}", paginate=True), "workflow_runs")
+    state_changed = workflow_runs_snapshot(runs_before) != workflow_runs_snapshot(runs_after)
+    return head_sha, check_runs, runs_after, annotations_by_id, jobs_by_id, state_changed
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description="Classify CI checks on a PR head commit via gh api.")
     ap.add_argument("--pr", required=True, type=int, help="Pull request number.")
     ap.add_argument("--repo", help="GitHub repository in owner/repo form (default: current gh repo).")
@@ -298,11 +346,11 @@ def main(argv=None):
         return 2
     try:
         repo = resolve_repo(args.repo)
-        head_sha, check_runs, workflow_runs, annotations_by_id, jobs_by_id = fetch_pr_ci(repo, args.pr)
+        head_sha, check_runs, workflow_runs, annotations_by_id, jobs_by_id, state_changed = fetch_pr_ci(repo, args.pr)
     except ApiError as exc:
         sys.stderr.write(f"ci_status: {exc}\n")
         return 2
-    entries, verdict = classify_entries(check_runs, workflow_runs, annotations_by_id, jobs_by_id)
+    entries, verdict = classify_entries(check_runs, workflow_runs, annotations_by_id, jobs_by_id, state_changed=state_changed)
     print(f"PR #{args.pr} ({repo} @ {head_sha[:12]}):")
     if not entries:
         print("  (no checks or workflow runs reported yet)")

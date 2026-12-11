@@ -19,7 +19,8 @@
     ".github/workflows/gauntlet.yml": [
       "23d348a0ce5c35426700bfd49ac76844aad14a6d830628ac032611cd2c88f7c9",
       "7ace6f8c44ed34a2b1ab994b63c0d734e1bec8decc06f5c23ae54c244c10b4c4",
-      "6ea885ef2f15f6005481da01a0f81a9eab6829379954a854a933b8dbe9b92d6c"
+      "6ea885ef2f15f6005481da01a0f81a9eab6829379954a854a933b8dbe9b92d6c",
+      "9bab6887bbdeb3a1ee02a38c3d7f88c2210f681aba468134f300afb3e454f65e"
     ],
     ".github/workflows/gauntlet-kit.yml": [
       "d45ba2e943b4dac5c9c2dd356ffd640df84f87d1b13fee311bea8d6bef83a319",
@@ -30,6 +31,6 @@
   "kit": {
     "revision": "5.2.1",
     "date": "2026-12-11",
-    "bundle_sha256": "91fe3c7032b3bcbb14904c07113562433bc601941d0a8bb315821a67486a52eb"
+    "bundle_sha256": "ad35f4f9e26897fafc8c0d52c79f00143d42689fe4a71f736bbf12766ca2aa99"
   }
 }
