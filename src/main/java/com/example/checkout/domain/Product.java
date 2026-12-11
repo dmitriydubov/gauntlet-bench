@@ -3,7 +3,7 @@ package com.example.checkout.domain;
 import java.util.Objects;
 
 /**
- * A catalog item. A promotional product is already sold at a special price.
+ * A catalog item. A promotional product is already sold at a special price and cannot receive extra promo discounts.
  */
 public record Product(String sku, String name, Money price, boolean promotional) {
 
