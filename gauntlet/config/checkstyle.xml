@@ -84,6 +84,10 @@
         <module name="SimplifyBooleanExpression"/>
         <module name="SimplifyBooleanReturn"/>
         <module name="EqualsHashCode"/>
+        <!-- An import nothing uses. An import only Javadoc needs counts as used (processJavadoc, on by default).
+             Fully qualified class names in code are not caught by any Checkstyle rule: they stay with the review.
+             With scope=all old unused imports of the project fail the gate too. -->
+        <module name="UnusedImports"/>
         <!-- A number in the logic needs a name. -1, 0, 1, 2 and constant definitions are fine. -->
         <module name="MagicNumber">
             <property name="ignoreHashCodeMethod" value="true"/>

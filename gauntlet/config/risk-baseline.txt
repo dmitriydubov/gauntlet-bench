@@ -1,0 +1,9 @@
+# The baseline of the old code (gauntlet/risks.md): what riskCensus and riskProbes leave open in a run over all the
+# code. At scope=all both gates are red only outside it; at scope=changed it is not read: a changed line is a new
+# trigger. The owner writes it: python3 gauntlet/tools/risk_map.py --baseline after
+# ./gradlew riskCensus riskProbes -Pgauntlet.scope=all --continue. An entry is three fields separated by a tab:
+#   <class> <path> <the trigger's line, blanks collapsed>   a trigger of riskCensus, without its line number
+#   <class> <METHOD> <path pattern>                          an endpoint of riskProbes
+#   risk-infra-errors handler <controller class>             the error handler probe of a controller
+# A closed trigger leaves the list: the gates name the entries that are closed or gone, --baseline-prune drops them
+# and --baseline writes the list anew.

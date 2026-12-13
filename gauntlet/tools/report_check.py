@@ -17,9 +17,11 @@ What it checks:
      prints for a file; a path in a worktree of the repository, such as the external route's copy, is read at the
      revision too when the revision has the file): each «…» group is one source line or a verbatim part of it that
      does not cut a word or a number of the line at either end («1» is not a part of «12»); "…" inside a group
-     marks an omitted part of that line, also at its start or end; whitespace does not count; bare «…» groups quote
-     nothing; the groups are consecutive and the first is within two lines of the stated one (a shift is reported
-     as a correction with the actual line). «рабочее дерево» reads the file on disk, and so does a path outside the
+     marks an omitted part of that line, also at its start or end; whitespace does not count; a \\uXXXX or
+     \\UXXXXXXXX escape counts as the character it names, in the quote and in the line (an escaped
+     backslash, \\\\u0041, stays); bare «…» groups quote nothing; the groups are
+     consecutive and the first is within two lines of the stated one (a shift is reported as a correction with the
+     actual line). «рабочее дерево» reads the file on disk, and so does a path outside the
      repository (absolute or with `../`) if it is a regular file - its lines are never printed. The same holds for
      the `проверено:` part of «опровергло бы:» when it names a `path:line`, or a command with its exit code, and
      quotes the result in «…» (a paraphrase of the result goes without «…»);
@@ -46,7 +48,9 @@ in; with no base that is a commit the report is not accepted. A base the report 
 its merge-base with HEAD is not the configured base's, that is a gap. In every form M is the actual count of changed
 paths. The compact form: sha256 is the actual digest, since is an ancestor of HEAD and K is its changed_since. «N из N
 — <paths>»: the paths are exactly the changed ones. N < M: «не прочитаны» names M - N of the changed paths, and the
-read paths, when they are listed before it, are all the others. Outside git only the form is checked. Exit code 0 -
+read paths, when they are listed before it, are all the others. Outside git only the form is checked. The verdict line
+names the mode - «OK (сверено с git, база <ref>)» or «OK (только форма: вне git)», the gaps likewise; --json gives it as
+"mode": "git" | "form". Exit code 0 -
 accepted, 1 - gaps, 2 - usage error.
 
 Hook mode reads the PreToolUse (`SubagentHandback`, `agent_type == "checker"`) or SubagentStop event from stdin and
@@ -119,6 +123,30 @@ BARE = "группы «…» без текста ничего не цитиру�
 def squeeze(text):
     """Whitespace does not count (section 3): compare texts with every whitespace character removed."""
     return "".join(text.split())
+
+
+# \uXXXX or \UXXXXXXXX after an even number of backslashes (none, or escaped backslashes): «\\u0041» stays as written
+UNICODE_ESCAPE = re.compile(r"(?<!\\)((?:\\\\)*)\\(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8}))")
+
+
+def unescape_unicode(text):
+    """The escapes \\uXXXX and \\UXXXXXXXX as the characters they name, so that a quote with the character matches a
+    source line with its escape and the other way round (an agent CLI passes an escape in a tool parameter as the
+    character itself). A surrogate pair of two \\u escapes is one character; a lone surrogate or a code point past
+    U+10FFFF stays as written."""
+    if "\\" not in text:
+        return text
+
+    def one(m):
+        code = int(m.group(2) or m.group(3), 16)
+        if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+            return m.group(0)
+        return m.group(1) + chr(code)
+
+    pair = re.compile(r"(?<!\\)((?:\\\\)*)\\u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})")
+    text = pair.sub(lambda m: m.group(1) + chr(0x10000 + ((int(m.group(2), 16) - 0xD800) << 10)
+                                               + (int(m.group(3), 16) - 0xDC00)), text)
+    return UNICODE_ESCAPE.sub(one, text)
 
 
 def short(text, limit=120):
@@ -208,9 +236,17 @@ def split_groups(region):
 
 
 def bare(pieces, command=False):
-    """True when every group is a bare "…" (or, for a command, «… опущено K строк …»): it matches any output and quotes
-    nothing."""
-    return all(("…" in p and not squeeze(p.replace("…", ""))) or (command and bool(OMITTED.match(p))) for p in pieces)
+    """True when every group has no text after unescape_unicode and whitespace removal - either a bare "…" (matches
+    any line), an escape-only whitespace group such as «\\u00a0», or (for a command) «… опущено K строк …» - while
+    literally blank groups («», «   ») stay valid for genuinely blank lines."""
+    def empty_piece(p):
+        if command and OMITTED.match(p):
+            return True
+        if any(fragments(p)):
+            return False
+        return "…" in p or bool(squeeze(p))
+
+    return all(empty_piece(p) for p in pieces)
 
 
 def code_span(text):
@@ -582,6 +618,41 @@ class Loaded:
         return self.lined
 
 
+FILTER_KEY_RE = re.compile(rb"^filter\.(.*)\.(clean|process|smudge|required)$", re.S)
+
+
+def git_filter_overrides(root):
+    """([`-c`, ...], None) disabling clean/process/smudge/required for each configured filter driver, or (None, why).
+    `git -c` takes the text up to the first = for the key, so a driver whose name holds = cannot be switched off this
+    way (a line break Git allows in no key): nothing is re-run then, and the reason shows the key as a bytes literal,
+    which gives its bytes back."""
+    fcode, fout, ferr = run_git(root, "config", "--null", "--name-only", "--list", binary=True)
+    if fcode not in (0, 1):
+        return None, "git config: " + ferr
+    drivers, seen = [], set()
+    for key in (k for k in fout.split(b"\0") if k):
+        m = FILTER_KEY_RE.match(key)
+        if not m:
+            continue
+        drv = m.group(1)
+        if b"=" in drv or b"\n" in drv:
+            what = "«=»" if b"=" in drv else "перевод строки"
+            return None, f"фильтр Git не отключить: ключ {key!r} нельзя передать через git -c - в имени драйвера {what}"
+        if drv not in seen:
+            seen.add(drv)
+            drivers.append(drv)
+    overrides = []
+    for drv in drivers:
+        try:
+            s = drv.decode("utf-8")
+            overrides += ["-c", f"filter.{s}.clean=", "-c", f"filter.{s}.process=",
+                          "-c", f"filter.{s}.smudge=", "-c", f"filter.{s}.required=false"]
+        except UnicodeDecodeError:
+            overrides += ["-c", b"filter." + drv + b".clean=", "-c", b"filter." + drv + b".process=",
+                          "-c", b"filter." + drv + b".smudge=", "-c", b"filter." + drv + b".required=false"]
+    return overrides, None
+
+
 class Repo:
     def __init__(self, directory):
         self.dir = os.path.abspath(directory)
@@ -600,8 +671,15 @@ class Repo:
         return self.commit("HEAD")
 
     def dirty(self):
-        code, out, err = run_git(self.root, "status", "--porcelain", "--untracked-files=normal")
-        return [l for l in out.splitlines() if l.strip()] if code == 0 else ["git status: " + err]
+        """(the lines of git status --porcelain, None), or (None, why the state of the working tree is not known):
+        an error is no changed path."""
+        overrides, why = git_filter_overrides(self.root)
+        if why:
+            return None, why
+        code, out, err = run_git(self.root, *overrides, "status", "--porcelain", "--untracked-files=normal")
+        if code != 0:
+            return None, "git status: " + err
+        return [l for l in out.splitlines() if l.strip()], None
 
     def trees(self):
         """The real paths of the repository's working trees, the most nested first: the root and every linked
@@ -686,8 +764,9 @@ class Repo:
 # ------------------------------------------------------------------------------------------------- quote matching
 
 def fragments(text):
-    """A «…» group squeezed: "…" inside it marks an omitted part of the line, the rest is verbatim and in order."""
-    return tuple(squeeze(part) for part in text.split("…"))
+    """A «…» group squeezed: "…" inside it marks an omitted part of the line, the rest is verbatim and in order.
+    Unicode escapes count as the characters they name (unescape_unicode), on both sides of the comparison."""
+    return tuple(squeeze(unescape_unicode(part)) for part in text.split("…"))
 
 
 def wordish(ch):
@@ -701,6 +780,7 @@ class Line:
     __slots__ = ("raw", "text", "gaps")
 
     def __init__(self, raw):
+        raw = unescape_unicode(raw)        # as fragments() reads a group: an escape is the character it names
         self.raw, self.text, self.gaps = raw, squeeze(raw), None
 
     def edge(self, i):
@@ -980,14 +1060,72 @@ def denied_short(words, letters):
     return None
 
 
-GIT_SUBCOMMANDS = ("grep", "show", "log", "ls-files", "rev-parse", "cat-file", "blame", "status")
+GIT_SUBCOMMANDS = ("grep", "show", "log", "diff", "ls-files", "rev-parse", "cat-file", "blame", "status")
 # options of the allowed subcommands that write a file (--output; --remerge-diff writes temporary objects into
 # .git/objects and leaves them when the re-run is stopped), run an external diff, grep, textconv or filter program
 # (--ext-diff, --ext-grep, --textconv, --filters), a pager (--open-files-in-pager, -O of git grep) or gpg
 # (--show-signature); --exec for good measure. Global options (-c, -C, --exec-path, -p, --git-dir, ...) never get
 # this far: the word after `git` must be the subcommand.
 GIT_DENIED = ("--output", "--ext-diff", "--ext-grep", "--textconv", "--filters", "--open-files-in-pager", "--exec",
-              "--show-signature", "--remerge-diff")
+              "--show-signature", "--remerge-diff", "--submodule")
+
+
+GIT_DIFF_BOOL_LONG = frozenset({
+    "--cached", "--staged", "--patch", "--no-patch", "--raw", "--patch-with-raw", "--patch-with-stat",
+    "--stat", "--numstat", "--shortstat", "--summary", "--compact-summary", "--dirstat", "--dirstat-by-file",
+    "--cumulative", "--name-only", "--name-status", "--minimal", "--patience", "--histogram",
+    "--indent-heuristic", "--no-indent-heuristic", "--check", "--full-index", "--binary",
+    "--no-renames", "--find-renames", "--find-copies", "--find-copies-harder", "--break-rewrites",
+    "--irreversible-delete", "--rename-empty", "--no-rename-empty", "--color", "--no-color",
+    "--color-moved", "--no-color-moved", "--no-color-moved-ws", "--word-diff", "--color-words",
+    "--abbrev", "--no-abbrev", "--text", "--ignore-cr-at-eol", "--ignore-space-at-eol",
+    "--ignore-space-change", "--ignore-all-space", "--ignore-blank-lines", "--function-context",
+    "--pickaxe-all", "--pickaxe-regex", "--relative", "--no-relative", "--no-prefix", "--default-prefix",
+    "--merge-base", "--no-ext-diff", "--no-textconv", "--quiet", "--exit-code",
+    "--ignore-submodules", "--ita-invisible-in-index", "--ita-visible-in-index",
+})
+GIT_DIFF_SAFE_SHORT = re.compile(r"-(?:[puswbaRDWz]+|U\d+|l\d+|[MCB](?:\d+%?)?(?:/\d+%?)?|[SGI].+)$")
+GIT_DIFF_WORKTREE_MSG = ("git diff с рабочим деревом и --no-index не перезапускаются (фильтр clean/process из "
+                         "атрибутов и обновление индекса): укажите две ревизии (A B, A..B, A...B) или "
+                         "--cached/--staged, пути - после «--»")
+
+
+def check_git_diff(diff_args, repo):
+    head = diff_args[:diff_args.index("--")] if "--" in diff_args else diff_args
+    cached, pos = False, []
+    for tok in head:
+        if tok.startswith("--"):
+            name = option_name(tok)
+            if name == "--no-index" or (len(name) >= 6 and "--no-index".startswith(name)):
+                return GIT_DIFF_WORKTREE_MSG
+            if tok in ("--cached", "--staged"):
+                cached = True
+            elif "=" not in tok and tok not in GIT_DIFF_BOOL_LONG:
+                return (f"опция git diff «{tok}» без «=» может поглотить ревизию и сравнить с рабочим деревом "
+                        "(фильтр clean/process из атрибутов и обновление индекса)")
+        elif tok.startswith("-") and tok != "-":
+            if not GIT_DIFF_SAFE_SHORT.match(tok):
+                return (f"опция git diff «{tok}» без привязанного значения может поглотить ревизию и сравнить с "
+                        "рабочим деревом (фильтр clean/process из атрибутов и обновление индекса)")
+        else:
+            pos.append(tok)
+    if cached:
+        if not pos:
+            return None
+        if len(pos) == 1 and ".." not in pos[0] and pos[0] != "-" and repo.commit(pos[0]):
+            return None
+        return GIT_DIFF_WORKTREE_MSG
+    if len(pos) == 2:
+        if all(".." not in r and r != "-" and repo.commit(r) for r in pos):
+            return None
+        return GIT_DIFF_WORKTREE_MSG
+    if len(pos) == 1:
+        sep = "..." if "..." in pos[0] else ".." if ".." in pos[0] else None
+        if sep:
+            a, b = pos[0].split(sep, 1)
+            if a and b and ".." not in a and ".." not in b and a != "-" and b != "-" and repo.commit(a) and repo.commit(b):
+                return None
+    return GIT_DIFF_WORKTREE_MSG
 
 
 def check_git(args):
@@ -1472,10 +1610,27 @@ def runnable(command, root, repo=None):
         return [found, "-I", "-B", trusted_path, "--repo", real_root, *script_args], None
     if program == "git":
         # log.diffMerges=remerge in a config would make `git log -m` write temporary objects, as --remerge-diff does;
-        # diff.<driver>.textconv in a config runs an external converter on show, log, blame and grep unless disabled
-        tail = [args[0], "--no-textconv", *args[1:]] if args[0] in ("show", "log", "blame", "grep") else args
+        # diff.<driver>.textconv in a config runs an external converter on show, log, blame, grep and diff unless
+        # disabled; diff.external and diff.<driver>.command run an external diff program on diff unless disabled;
+        # diff.submodule=diff spawns a nested `git diff` in each submodule without these flags unless --submodule=short;
+        # diff.autoRefreshIndex=false keeps diff from rewriting .git/index
+        checked_repo = repo if repo is not None else Repo(root)
+        extra_cfg, err = git_filter_overrides(checked_repo.root if checked_repo.git else root)
+        if err:
+            return None, err
+        if args[0] == "diff":
+            reason = check_git_diff(args[1:], checked_repo)
+            if reason:
+                return None, reason
+            tail = [args[0], "--no-ext-diff", "--no-textconv", "--submodule=short", *args[1:]]
+        elif args[0] in ("show", "log"):
+            tail = [args[0], "--no-textconv", "--submodule=short", *args[1:]]
+        elif args[0] in ("blame", "grep"):
+            tail = [args[0], "--no-textconv", *args[1:]]
+        else:
+            tail = args
         return [found, "--no-pager", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false",
-                "-c", "log.diffMerges=separate", *tail], None
+                "-c", "log.diffMerges=separate", "-c", "diff.autoRefreshIndex=false", *extra_cfg, *tail], None
     if program == "rg":
         return [found, "--no-config", *args], None
     return [found, *args], None
@@ -1551,8 +1706,10 @@ def check_commands(report, repo, rev, run):
         if head != rev:
             why_not = f"HEAD {str(head)[:12]} не равен ревизии отчёта {rev[:12]}"
         else:
-            dirty = repo.dirty()
-            if dirty:
+            dirty, unknown = repo.dirty()
+            if unknown:
+                why_not = unknown
+            elif dirty:
                 why_not = f"рабочее дерево не чистое ({len(dirty)} путей в git status --porcelain)"
     if why_not:
         for c in report.commands:
@@ -2218,6 +2375,8 @@ def _reviewer_git_gaps(repo_path, n_read, m_total, tail, form, digest_m, dash_m,
     """The gaps of «Осмотрено: файлы диффа N из M …» against git, for the form the line passed: "digest" (the compact
     one), "paths" (N из N with the paths), "unread" (N < M with «не прочитаны») or None (the form is already a gap:
     only M is compared). The reference is the configured base (_reviewer_base)."""
+    if not reviewer_repo(repo_path):
+        return [f"--repo {repo_path}: не рабочее дерево git"]
     base, why = _reviewer_base(repo_path)
     if why:
         return [f"база для git-сверки «Осмотрено» не определена: {why}"]
@@ -2399,18 +2558,29 @@ def main(argv=None):
     repo_path = opts.repo if repo_explicit else "."
     if opts.reviewer:
         if not repo_explicit:
-            gaps = reviewer_report_gaps(text, ".")
+            checked = reviewer_repo(".")            # what reviewer_report_gaps(text, ".") checks against
         elif not os.path.isdir(repo_path):
             return usage(opts, f"--repo {repo_path}: нет такого каталога")
         else:
-            gaps = reviewer_gaps(text, repo_path=reviewer_repo(repo_path) or repo_path)
-        if opts.json:
-            print(json.dumps({"report": opts.report, "ok": not gaps, "gaps": gaps, "exit_code": 0 if not gaps else 1},
-                             ensure_ascii=False, indent=2))
-        elif gaps:
-            print("report_check (--reviewer): " + "; ".join(gaps))
+            checked = reviewer_repo(repo_path)
+        if repo_explicit and not checked:
+            gaps = reviewer_gaps(text, repo_path=None) + [f"--repo {repo_path}: не рабочее дерево git"]
+            mode, how = "form", "вне git"
         else:
-            print("report_check (--reviewer): OK")
+            gaps = reviewer_gaps(text, repo_path=checked)
+            # the mode is printed with the verdict: an OK of the form alone (outside git) is not an OK against git
+            if checked:
+                base, _ = _reviewer_base(checked)
+                mode, how = "git", f"сверено с git, база {base or 'не определена'}"
+            else:
+                mode, how = "form", "только форма: вне git"
+        if opts.json:
+            print(json.dumps({"report": opts.report, "ok": not gaps, "mode": mode, "gaps": gaps,
+                              "exit_code": 0 if not gaps else 1}, ensure_ascii=False, indent=2))
+        elif gaps:
+            print("report_check (--reviewer): " + "; ".join(gaps) + f" ({how})")
+        else:
+            print(f"report_check (--reviewer): OK ({how})")
         return 0 if not gaps else 1
     if not os.path.isdir(repo_path):
         return usage(opts, f"--repo {repo_path}: нет такого каталога")

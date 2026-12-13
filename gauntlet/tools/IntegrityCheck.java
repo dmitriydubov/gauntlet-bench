@@ -88,6 +88,7 @@ public class IntegrityCheck {
             + "|bootDist\\w*|bootStartScripts|bootBuildImage|publish\\w*|generate\\w*|openApi\\w*|Jar|Javadoc|Zip|Tar)";
     static final Pattern HARMLESS_NAME = Pattern.compile("(?i)^(?:" + HARMLESS_NAMES + ")$");
     static final Pattern ALLOW_LINE_SUFFIX = Pattern.compile("^(.+):(\\d+)$");
+    static final Pattern ALLOW_RULE = Pattern.compile("[A-Z]\\d+");
     static final Pattern DISABLED = Pattern.compile("\\b(is)?[eE]nabled\\s*=\\s*false|setEnabled\\s*\\(\\s*false");
     /**
      * The end of a call chain that names tasks: {@code named("x")}, {@code getByName<T>("x")},
@@ -113,8 +114,12 @@ public class IntegrityCheck {
             + "|leftShift|plusAssign|minusAssign|apply|also|run|let|with|tap)(?![\\w$])");
     /** Kotlin's with(...) around the patterns: {@code with(excludes) { add("x") }} changes them as well. */
     static final Pattern WITH_CALL = Pattern.compile("(?<![\\w$.])with\\s*$");
-    /** The Test tasks the gauntlet runs; testTask is the Test task of a JVM test suite (testing.suites.test). */
-    static final Pattern GATE_TEST = Pattern.compile("test|archTest|acceptanceTest|gherkinMutantsRun|testTask");
+    /**
+     * The Test tasks the gauntlet runs; testTask is the Test task of a JVM test suite (testing.suites.test). 5.2.2: the
+     * risk tasks too - a filter left riskProbes NO-SOURCE with no probe run.
+     */
+    static final Pattern GATE_TEST = Pattern.compile(
+            "test|archTest|acceptanceTest|gherkinMutantsRun|testTask|riskTest|riskAcceptanceTest|riskProbes");
     /**
      * Test tasks by their type: {@code withType(Test)}, {@code withType<Test>()}, {@code withType(Test::class.java)};
      * in Kotlin also a delegate of a task that exists already, {@code val test by tasks.getting(Test::class)}.
@@ -231,7 +236,8 @@ public class IntegrityCheck {
                     false, "build script reconfigures a gate (gates live in gauntlet/gauntlet.gradle)"),
             rule("B4", Kind.BUILD, "tasks\\s*\\.\\s*(named|getByName|register)\\s*(<[^>]*>)?\\s*\\(\\s*[\"'](gauntlet\\w*"
                     + "|crapGate|dryGate|integrityCheck|testCensus|archTest|acceptanceTest|acceptanceCheck|gherkin\\w+"
-                    + "|mutationGate|pitest|pitSummary|jacocoTestReport|checkstyleGate|pmdGate|cpdReport)[\"']", false,
+                    + "|mutationGate|pitest|pitSummary|jacocoTestReport|checkstyleGate|pmdGate|cpdReport"
+                    + "|riskTest|riskAcceptanceTest|riskCoverage|riskCensus|riskProbeClasses|riskProbes)[\"']", false,
                     "build script touches a gauntlet task"),
             rule("B5", Kind.BUILD, "afterEvaluate|taskGraph|whenReady|beforeTask|projectsEvaluated", false,
                     "late build configuration can override the gauntlet"),
@@ -1513,19 +1519,37 @@ public class IntegrityCheck {
             if (line.isEmpty()) {
                 continue;
             }
-            String[] parts = line.split("\\s+");
-            if (parts.length >= 2) {
-                String glob = parts[0];
+            String[] entry = allowEntry(line);
+            if (entry != null) {
+                String glob = entry[0];
                 int allowLine = -1;
                 Matcher lm = ALLOW_LINE_SUFFIX.matcher(glob);
                 if (lm.matches()) {
                     glob = lm.group(1);
                     allowLine = Integer.parseInt(lm.group(2));
                 }
-                list.add(new Allow(FileSystems.getDefault().getPathMatcher("glob:" + glob), allowLine, parts[1]));
+                list.add(new Allow(FileSystems.getDefault().getPathMatcher("glob:" + glob), allowLine, entry[1]));
             }
         }
         return list;
+    }
+
+    /**
+     * One allowlist line without its comment as {glob, rule id}, read from its end: the last token is the rule id when
+     * it looks like one ([A-Z] and digits) and the glob is all before it, so a path may hold spaces; otherwise the
+     * first token is the glob and the second the rule id, as before. Null with fewer than two tokens. TestCensus and
+     * GherkinIo read a line the same way.
+     */
+    static String[] allowEntry(String line) {
+        String[] parts = line.split("\\s+");
+        if (parts.length < 2) {
+            return null;
+        }
+        String last = parts[parts.length - 1];
+        if (ALLOW_RULE.matcher(last).matches()) {
+            return new String[] {line.substring(0, line.length() - last.length()).trim(), last};
+        }
+        return new String[] {parts[0], parts[1]};
     }
 
     static Rule rule(String id, Kind kind, String regex, boolean includeComments, String why) {
