@@ -44,3 +44,5 @@
 Заказ: `{"id", "cartId", "items", "subtotal", "total", "createdAt"}`.
 
 Акционный товар (`promotional: true`) уже продаётся по специальной цене.
+
+Live check of the gauntlet kit 5.2.2: draft PRs 7 and 8 from live/kit-5.2.2, not for merge.
