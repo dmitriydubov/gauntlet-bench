@@ -1,0 +1,30 @@
+# Paths only the repository owner changes: a pull request that touches one needs the owner's review once the
+# default branch requires a review from Code Owners (gauntlet/README.md, section 5). The same list as HUMAN_OWNED of
+# gauntlet/hooks/guard.py, which the check `gauntlet kit unchanged` enforces. Paths are case sensitive.
+# gauntlet/install.sh writes @<owner> as GAUNTLET_CODEOWNER names it (a user @name or a team @org/team).
+
+/gauntlet/ @<owner>
+/.claude/ @<owner>
+/CLAUDE.md @<owner>
+/.github/workflows/gauntlet.yml @<owner>
+/.github/workflows/gauntlet-kit.yml @<owner>
+/.github/CODEOWNERS @<owner>
+/.gitlab/CODEOWNERS @<owner>
+/CODEOWNERS @<owner>
+/docs/CODEOWNERS @<owner>
+
+# the instructions, roles, settings, hooks, rules and skills of the other agent tools, and the project's MCP servers
+/AGENTS.md @<owner>
+/AGENTS.override.md @<owner>
+/.codex/ @<owner>
+/GEMINI.md @<owner>
+/.gemini/ @<owner>
+/.agents/ @<owner>
+/.grok/ @<owner>
+/.kimi-code/ @<owner>
+/QWEN.md @<owner>
+/.qwen/ @<owner>
+/.qwenignore @<owner>
+/.agentignore @<owner>
+/.aiignore @<owner>
+/.mcp.json @<owner>

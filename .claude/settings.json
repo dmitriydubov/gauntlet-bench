@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"$CLAUDE_PROJECT_DIR/gauntlet/hooks/session_start.sh\"",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/gauntlet/hooks/session_start.sh\" --mode",
             "timeout": 180
           }
         ]
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/gauntlet/hooks/guard.py\""
+            "command": "bash \"$CLAUDE_PROJECT_DIR/gauntlet/hooks/mode.sh\" python3 \"$CLAUDE_PROJECT_DIR/gauntlet/hooks/guard.py\""
           }
         ]
       },
@@ -26,7 +26,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/gauntlet/tools/report_check.py\" --hook",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/gauntlet/hooks/mode.sh\" python3 \"$CLAUDE_PROJECT_DIR/gauntlet/tools/report_check.py\" --hook",
             "timeout": 60,
             "statusMessage": "Gauntlet: checking the subagent report..."
           }
@@ -38,7 +38,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/gauntlet/hooks/stop_gate.py\" --task gauntletFast --max-attempts 3 --timeout 1700",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/gauntlet/hooks/mode.sh\" python3 \"$CLAUDE_PROJECT_DIR/gauntlet/hooks/stop_gate.py\" --task gauntletFast --max-attempts 3 --timeout 1700",
             "timeout": 1800,
             "statusMessage": "Gauntlet: running ./gradlew gauntletFast..."
           }
@@ -51,7 +51,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/gauntlet/hooks/stop_gate.py\" --task mutationGate --max-attempts 2 --timeout 3300",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/gauntlet/hooks/mode.sh\" python3 \"$CLAUDE_PROJECT_DIR/gauntlet/hooks/stop_gate.py\" --task mutationGate --max-attempts 2 --timeout 3300",
             "timeout": 7200,
             "statusMessage": "Gauntlet: running ./gradlew mutationGate for the hardener..."
           }
@@ -62,7 +62,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/gauntlet/tools/report_check.py\" --hook",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/gauntlet/hooks/mode.sh\" python3 \"$CLAUDE_PROJECT_DIR/gauntlet/tools/report_check.py\" --hook",
             "timeout": 60,
             "statusMessage": "Gauntlet: checking the subagent report..."
           }
@@ -90,7 +90,13 @@
       "Bash(python3 -B gauntlet/hooks/stop_gate.py --diff-digest:*)",
       "Bash(python3 -B gauntlet/tools/prose_check.py:*)",
       "Bash(python3 -B gauntlet/tools/symbol_map.py:*)",
-      "Bash(python3 -B gauntlet/tools/docs_registry.py:*)"
+      "Bash(python3 -B gauntlet/tools/docs_registry.py:*)",
+      "Bash(python3 -B \"$(git rev-parse --show-toplevel)/gauntlet/tools/risk_map.py\":*)",
+      "Bash(python3 -B \"$(git rev-parse --show-toplevel)/gauntlet/tools/ci_status.py\":*)",
+      "Bash(python3 gauntlet/tools/risk_map.py:*)",
+      "Bash(python3 gauntlet/tools/ci_status.py:*)",
+      "Bash(python3 -B gauntlet/tools/risk_map.py:*)",
+      "Bash(python3 -B gauntlet/tools/ci_status.py:*)"
     ],
     "deny": [
       "Bash(gh pr merge:*)",

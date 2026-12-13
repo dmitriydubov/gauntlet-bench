@@ -21,7 +21,7 @@ hooks:
 
 **Проектные правила роли.** Если есть `gauntlet/config/role-policy.md`, прочитай его до начала работы и соблюдай как
 дополнительные ограничения проекта. Ослабить правила набора он не может: при конфликте с этим файлом,
-`gauntlet/CLAUDE.md` или `gauntlet/subagents.md` действует более строгое правило.
+`gauntlet/PROCESS.md` или `gauntlet/subagents.md` действует более строгое правило.
 
 **До начала работы.** Прочитай через `read_file` разделы 1, 3 и карточку 4.6 в `gauntlet/subagents.md` и памятку
 `.claude/agents/checker.md`. Выполни `git rev-parse HEAD` для шапки отчёта.

@@ -4,4 +4,4 @@
 корзина и заказы на Spring Boot 4, хранилище в памяти. Устройство пакетов и соглашения — `README.md`, серия задач —
 `docs/series.md`. gauntlet охраняет корневую сборку (`module=` пуст в gauntlet/config/gauntlet.properties).
 
-@gauntlet/CLAUDE.md
+@gauntlet/RULES.md

@@ -193,6 +193,11 @@ final class GherkinSlowest {
 
     static Map<Integer, Integer> sourceLineMap(String[] row, Map<String, FeatureDoc> parsedDocs,
                                                Map<String, Map<Integer, Integer>> rowMaps) {
+        return sourceLineMap(row, null, parsedDocs, rowMaps);
+    }
+
+    static Map<Integer, Integer> sourceLineMap(String[] row, Path root, Map<String, FeatureDoc> parsedDocs,
+                                               Map<String, Map<Integer, Integer>> rowMaps) {
         if (row == null || row.length < 3) {
             return Map.of();
         }
@@ -207,6 +212,9 @@ final class GherkinSlowest {
             FeatureDoc doc = parsedDocs.get(row[1]);
             if (doc == null && !parsedDocs.containsKey(row[1])) {
                 Path src = Path.of(row[1]);
+                if (!Files.isRegularFile(src) && root != null && !src.isAbsolute()) {
+                    src = root.resolve(src);
+                }
                 if (Files.isRegularFile(src)) {
                     List<String> lines = new ArrayList<>(Files.readAllLines(src, StandardCharsets.UTF_8));
                     if (!lines.isEmpty() && lines.get(0).startsWith("\uFEFF")) {

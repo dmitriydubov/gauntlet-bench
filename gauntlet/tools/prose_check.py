@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only prose and Markdown integrity check for repository documentation (gauntlet/CLAUDE.md, rule 15).
+"""Read-only prose and Markdown integrity check for repository documentation (gauntlet/PROCESS.md, rule 15).
 
   python3 gauntlet/tools/prose_check.py [--repo DIR] [--base REF] [--json] [FILE ...]
 
@@ -23,7 +23,9 @@ the repository root or `<module>/`, root agent rule files `CLAUDE.md`/`AGENTS.md
      4-space indented code blocks and inline code spans (`...`); in `--base` mode, untouched documents report only links
      whose target path is touched by the branch diff, and links to git-ignored build outputs are skipped when absent;
   3. optional maximum character length of `<module>/README.md` (or root `README.md` for a root build) only when
-     `readme.maxChars` is explicitly set in `gauntlet/config/gauntlet.properties` (or `gauntlet/config/<module>/gauntlet.properties`).
+     `readme.maxChars` is explicitly set in `gauntlet/config/gauntlet.properties` (or `gauntlet/config/<module>/gauntlet.properties`);
+  4. the fixed maximum length of `gauntlet/RULES.md`, the rules every session reads: 6000 characters (`rules.maxChars`,
+     the same finding as `readme.maxChars`) - checked when the file is named, and in the `--base` mode when it changed.
 
 Exit code: 0 - no findings; 1 - one or more findings; 2 - usage or environment error. Never modifies files or `.git`.
 """
@@ -42,6 +44,8 @@ import urllib.parse
 sys.dont_write_bytecode = True
 
 PROPERTIES_REL = "gauntlet/config/gauntlet.properties"
+RULES_REL = "gauntlet/RULES.md"
+RULES_MAX_CHARS = 6000
 DEFAULT_BASE = "origin/main"
 DOC_EXTENSIONS = (".md", ".markdown")
 ROOT_AGENT_DOCS = frozenset({"claude.md", "agents.md", "agents.override.md", "gemini.md", "qwen.md"})
@@ -138,7 +142,7 @@ TRACE_RULES = (
         "упоминание gauntlet или имени гейта вне рабочего контура (правило 15)",
         re.compile(
             r"\b(?:gauntlet|gauntletFast|mutationGate|gherkinMutation|gherkinMutants|gherkinMutantsRun|"
-            r"integrityCheck|checkstyleGate|pmdGate|crapGate|dryGate|testCensus|acceptanceCheck|"
+            r"integrityCheck|checkstyleGate|pmdGate|crapGate|dryGate|testCensus|acceptanceCheck|riskCensus|riskProbes|"
             r"pitSummary|gauntletScope|gauntletInfo)\b",
             re.I,
         ),
@@ -923,6 +927,36 @@ def check_readme_length(rel_path, abs_path, common_props, modules, overlays):
     return []
 
 
+def check_rules_length(repo_root):
+    """gauntlet/RULES.md longer than RULES_MAX_CHARS: a finding of the readme.maxChars form. A link out of the
+    repository is not followed."""
+    path = os.path.join(repo_root, *RULES_REL.split("/"))
+    real = os.path.realpath(path)
+    if not real.startswith(repo_root + os.sep) or not os.path.isfile(real):
+        return []
+    actual = len(read_text(real))
+    if actual > RULES_MAX_CHARS:
+        return [{
+            "file": RULES_REL,
+            "line": 1,
+            "rule": "rules.maxChars",
+            "message": f"длина {RULES_REL} составляет {actual} симв., что превышает rules.maxChars={RULES_MAX_CHARS}",
+        }]
+    return []
+
+
+def names_rules(repo_root, file_args, orig_cwd):
+    """True when one of the FILE arguments is gauntlet/RULES.md (the contour checks leave gauntlet/ out)."""
+    for raw in file_args:
+        cand = raw if os.path.isabs(raw) else os.path.join(orig_cwd, raw)
+        if not os.path.lexists(cand):
+            cand = os.path.join(repo_root, raw)
+        rel = os.path.relpath(os.path.realpath(cand), repo_root).replace(os.sep, "/")
+        if rel == RULES_REL:
+            return True
+    return False
+
+
 def resolve_repo_root(repo_arg):
     if repo_arg is not None:
         if "\x00" in repo_arg or not repo_arg.strip() or not os.path.isdir(repo_arg):
@@ -1101,6 +1135,7 @@ def main(argv=None):
             trace_set = set(explicit_targets)
             readable_targets = explicit_targets
             checked_targets = explicit_targets
+            rules = names_rules(repo_root, opts.files, orig_cwd)
         else:
             base_ref = opts.base if opts.base is not None else (common_props.get("baseRef", "").strip() or DEFAULT_BASE)
             changed_docs, all_docs, touched_paths, escaped_changed, err = discover_docs_for_base(
@@ -1112,6 +1147,7 @@ def main(argv=None):
             trace_set = set(changed_docs)
             readable_targets = all_docs
             checked_targets = sorted(set(all_docs) | set(escaped_changed))
+            rules = RULES_REL in touched_paths
             for esc_rel in escaped_changed:
                 findings.append({
                     "file": esc_rel,
@@ -1140,6 +1176,9 @@ def main(argv=None):
             )
             if do_traces:
                 findings.extend(check_readme_length(rel, abs_path, common_props, modules, overlays))
+        if rules:
+            findings.extend(check_rules_length(repo_root))
+            checked_targets = sorted(set(checked_targets) | {RULES_REL})
     except (OSError, ValueError) as e:
         sys.stderr.write(f"prose_check: {e}\n")
         return 2

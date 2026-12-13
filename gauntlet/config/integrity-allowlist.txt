@@ -2,12 +2,19 @@
 # Rule IDs are printed by the integrity check (T1..T5 tests, M1..M3 main code, F1 features,
 # B1..B5 build scripts, P1 test properties), by the test census (T6: a test class that test or
 # archTest compiled but did not run; the path is its source file), by acceptanceCheck (F2: a scenario
-# a feature file defines did not run; the path is the feature file), and by gherkinMutants (F3: a
+# a feature file defines did not run; the path is the feature file), by gherkinMutants (F3: a
 # parameterless scenario has no Examples value to mutate; optional :<line> scopes the exemption to that
-# scenario only). Agents cannot edit this file.
+# scenario only), and by gherkinMutation (F4: an Examples column whose killed mutants all fail with a
+# non-assertion exception in glue code at the first step that uses it; :<line> of that Scenario Outline
+# is required, F4 without :<line> is not accepted). Agents cannot edit this file.
+# A line is read from its end: the last token is the rule id and everything before it is the path
+# glob, so a path may hold spaces. The reason always goes after '#', never as a bare word after
+# the rule id.
 #
 # src/main/java/**/entity/*.java          M1   # Hibernate @Generated on DB-generated columns
 # build.gradle.kts                        B2   # excludeTags("slow") reviewed by a human
 # src/test/java/**/*SlowTest.java         T6   # the same slow tests: they run in the nightly build
+# src/test/java/com/example/Slow Report Test.java  T6   # a path with spaces, as written
 # src/acceptanceTest/resources/features/reports.feature  F2   # its @slow scenarios: nightly, as above
 # src/acceptanceTest/resources/features/health.feature:18  F3   # parameterless smoke check reviewed by a human
+# src/acceptanceTest/resources/features/legacy.feature:24  F4   # legacy lookup column reviewed by a human
