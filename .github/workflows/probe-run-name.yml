@@ -1,0 +1,14 @@
+# Temporary probe of kit revision 5.2.2 (contract section 4): is github.run_id available in run-name, and what do
+# display_title and pull_requests of a pull_request run hold. Removed by the next commit of this branch.
+name: probe run-name
+run-name: ${{ github.event_name == 'pull_request' && format('#{0} {1} ({2}): {3}', github.event.pull_request.number, github.event.pull_request.base.ref, github.run_id, github.event.pull_request.title) || '' }}
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: echo "run_id=$GITHUB_RUN_ID"
