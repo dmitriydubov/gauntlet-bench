@@ -1,14 +1,28 @@
-# Temporary probe of kit revision 5.2.2 (contract section 4): is github.run_id available in run-name, and what do
-# display_title and pull_requests of a pull_request run hold. Removed by the next commit of this branch.
+# Temporary probe of kit revision 5.2.2 (contract section 4): is github.run_id available in run-name, what do
+# display_title and pull_requests of a pull_request run hold, and does a check run created with the workflow's token
+# keep the details_url and external_id it is given. Removed by a later commit of this branch.
 name: probe run-name
 run-name: "${{ github.event_name == 'pull_request' && format('#{0} {1} ({2}): {3}', github.event.pull_request.number, github.event.pull_request.base.ref, github.run_id, github.event.pull_request.title) || '' }}"
 on:
   pull_request:
 permissions:
   contents: read
+  checks: write
 jobs:
   probe:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - run: echo "run_id=$GITHUB_RUN_ID"
+      - name: Create a check run with details_url and external_id
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+        run: |
+          echo "run_id=$GITHUB_RUN_ID"
+          gh api -X POST "repos/$GITHUB_REPOSITORY/check-runs" -f name="probe check ($BASE_BRANCH)" \
+            -f head_sha="$HEAD_SHA" -f status=completed -f conclusion=success \
+            -f details_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            -f external_id="gauntlet-kit #$PR_NUMBER $BASE_BRANCH ($GITHUB_RUN_ID)" \
+            -f "output[title]=probe" -f "output[summary]=probe" --jq '[.id, .details_url, .external_id, .check_suite.id] | @tsv'
